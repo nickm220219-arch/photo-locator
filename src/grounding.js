@@ -1,0 +1,400 @@
+import { haversineKm } from './astronomy.js';
+import { buildCoordinateDetails } from './extractor.js';
+import { countryCodeToFlag } from './geocoder.js';
+
+const PHOTON_BASE = 'https://photon.komoot.io/api/';
+const WIKIPEDIA_BASE = 'https://en.wikipedia.org/w/api.php';
+const USER_AGENT = 'InternationalPhotoLocator/2.0 (local-desktop-tool)';
+const MAX_CACHE = 400;
+
+const groundingCache = new Map();
+
+function cacheGet(key) {
+  return groundingCache.has(key) ? groundingCache.get(key) : undefined;
+}
+
+function cachePut(key, val) {
+  if (groundingCache.size >= MAX_CACHE) {
+    const oldest = groundingCache.keys().next().value;
+    groundingCache.delete(oldest);
+  }
+  groundingCache.set(key, val);
+}
+
+function tokenize(str) {
+  return String(str || '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .split(/[^a-z0-9]+/)
+    .filter((t) => t.length >= 2);
+}
+
+/**
+ * Queries Komoot Photon (OpenStreetMap POI/address search) with optional proximity bias.
+ */
+export async function queryPhoton(query, biasLat = null, biasLon = null, fetchImpl = fetch) {
+  const cleaned = String(query || '').trim();
+  if (!cleaned) return [];
+
+  const hasBias = typeof biasLat === 'number' && Number.isFinite(biasLat)
+    && typeof biasLon === 'number' && Number.isFinite(biasLon);
+  const biasKey = hasBias ? `@${biasLat.toFixed(2)},${biasLon.toFixed(2)}` : '';
+  const cacheKey = `photon:${cleaned.toLowerCase()}${biasKey}`;
+  const cached = cacheGet(cacheKey);
+  if (cached) return cached;
+
+  let url = `${PHOTON_BASE}?q=${encodeURIComponent(cleaned)}&limit=6&lang=en`;
+  if (hasBias) {
+    url += `&lat=${encodeURIComponent(biasLat)}&lon=${encodeURIComponent(biasLon)}`;
+  }
+
+  try {
+    const res = await fetchImpl(url, {
+      headers: {
+        'User-Agent': USER_AGENT,
+        Accept: 'application/json'
+      },
+      signal: AbortSignal.timeout(6000)
+    });
+    if (!res.ok) return [];
+    const data = await res.json();
+    const features = Array.isArray(data?.features) ? data.features : [];
+
+    const results = features
+      .map((f) => {
+        const coords = f?.geometry?.coordinates;
+        if (!Array.isArray(coords) || coords.length < 2) return null;
+        const lon = Number(coords[0]);
+        const lat = Number(coords[1]);
+        if (!Number.isFinite(lat) || !Number.isFinite(lon)) return null;
+
+        const p = f.properties || {};
+        const countryCode = String(p.countrycode || '').trim().toUpperCase();
+        const streetLine = [p.street, p.housenumber].filter(Boolean).join(' ') || null;
+        const city = p.city || p.town || p.village || p.locality || p.district || null;
+        const formattedLabel = [
+          p.name,
+          streetLine,
+          p.postcode,
+          city,
+          p.state,
+          p.country
+        ].filter(Boolean).join(', ');
+
+        return {
+          source: 'OpenStreetMap (Photon)',
+          name: p.name || null,
+          street: p.street || null,
+          housenumber: p.housenumber ? String(p.housenumber) : null,
+          postcode: p.postcode || null,
+          city,
+          state: p.state || null,
+          country: p.country || null,
+          countryCode: /^[A-Z]{2}$/.test(countryCode) ? countryCode : null,
+          osmKey: p.osm_key || null,
+          osmValue: p.osm_value || null,
+          type: p.type || null,
+          lat: Number(lat.toFixed(6)),
+          lon: Number(lon.toFixed(6)),
+          formattedLabel: formattedLabel || `${lat.toFixed(5)}, ${lon.toFixed(5)}`
+        };
+      })
+      .filter(Boolean);
+
+    cachePut(cacheKey, results);
+    return results;
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * Queries English Wikipedia Search + Coordinates API for landmarks, buildings, bridges, and monuments.
+ */
+export async function queryWikipediaGeo(query, fetchImpl = fetch) {
+  const cleaned = String(query || '').trim();
+  if (!cleaned) return [];
+
+  const cacheKey = `wiki:${cleaned.toLowerCase()}`;
+  const cached = cacheGet(cacheKey);
+  if (cached) return cached;
+
+  const url = `${WIKIPEDIA_BASE}?action=query&generator=search&gsrsearch=${encodeURIComponent(cleaned)}&gsrlimit=4&prop=coordinates|description&format=json&origin=*`;
+
+  try {
+    const res = await fetchImpl(url, {
+      headers: {
+        'User-Agent': USER_AGENT,
+        Accept: 'application/json'
+      },
+      signal: AbortSignal.timeout(6000)
+    });
+    if (!res.ok) return [];
+    const data = await res.json();
+    const pages = data?.query?.pages ? Object.values(data.query.pages) : [];
+
+    const results = pages
+      .map((page) => {
+        const coord = Array.isArray(page?.coordinates) ? page.coordinates[0] : null;
+        if (!coord) return null;
+        const lat = Number(coord.lat);
+        const lon = Number(coord.lon);
+        if (!Number.isFinite(lat) || !Number.isFinite(lon)) return null;
+
+        return {
+          source: 'Wikipedia',
+          name: page.title || null,
+          description: page.description || null,
+          street: null,
+          housenumber: null,
+          postcode: null,
+          city: null,
+          state: null,
+          country: null,
+          countryCode: null,
+          type: 'landmark',
+          lat: Number(lat.toFixed(6)),
+          lon: Number(lon.toFixed(6)),
+          formattedLabel: [page.title, page.description].filter(Boolean).join(' — ')
+        };
+      })
+      .filter(Boolean);
+
+    cachePut(cacheKey, results);
+    return results;
+  } catch {
+    return [];
+  }
+}
+
+function isSpecificTier(tier) {
+  return tier === 'exact_poi_or_address'
+    || tier === 'street_or_intersection'
+    || tier === 'neighborhood';
+}
+
+function buildCandidateQueries(cand) {
+  const queries = [];
+  if (Array.isArray(cand.searchQueries)) {
+    for (const q of cand.searchQueries) {
+      if (typeof q === 'string' && q.trim().length >= 3) {
+        queries.push(q.trim());
+      }
+    }
+  }
+
+  const place = String(cand.placeName || '').trim();
+  const street = String(cand.streetAddress || '').trim();
+  const city = String(cand.city || '').trim();
+  const country = String(cand.country || '').trim();
+
+  if (place && place.toLowerCase() !== city.toLowerCase() && place.toLowerCase() !== country.toLowerCase()) {
+    const q1 = [place, street, city, country].filter(Boolean).join(' ');
+    const q2 = [place, city || country].filter(Boolean).join(' ');
+    if (q1) queries.push(q1);
+    if (q2) queries.push(q2);
+  } else if (street) {
+    queries.push([street, city, country].filter(Boolean).join(' '));
+  }
+
+  return [...new Set(queries)].slice(0, 3);
+}
+
+function scoreGroundingHit(cand, hit, queryTokens) {
+  // 1. Country conflict hard rejection
+  if (cand.countryCode && hit.countryCode && cand.countryCode.toUpperCase() !== hit.countryCode.toUpperCase()) {
+    return { rejected: true, score: -100, distKm: null };
+  }
+
+  const hasCandCoords = typeof cand.lat === 'number' && typeof cand.lon === 'number';
+  const distKm = hasCandCoords ? haversineKm(cand.lat, cand.lon, hit.lat, hit.lon) : 0;
+
+  // 2. Distance anti-false-snap guard
+  const maxDistKm = isSpecificTier(cand.precisionTier) ? 120 : 400;
+  if (hasCandCoords && distKm > maxDistKm) {
+    return { rejected: true, score: -100, distKm };
+  }
+
+  let score = 0;
+  const placeTokens = tokenize(cand.placeName);
+  const streetTokens = tokenize(cand.streetAddress);
+  const hitNameTokens = new Set(tokenize(hit.name));
+  const hitStreetTokens = new Set(tokenize([hit.street, hit.formattedLabel].filter(Boolean).join(' ')));
+
+  // Name token match (strongest signal for specific shops/landmarks)
+  let matchedPlaceTokens = 0;
+  for (const t of placeTokens) {
+    if (t.length < 3) continue;
+    if (hitNameTokens.has(t)) {
+      score += 4;
+      matchedPlaceTokens++;
+    } else if (hitStreetTokens.has(t)) {
+      score += 2;
+      matchedPlaceTokens++;
+    }
+  }
+
+  // Street & house number matches
+  for (const t of streetTokens) {
+    if (/^\d+[a-z]?$/i.test(t)) {
+      if (hit.housenumber && hit.housenumber.toLowerCase() === t.toLowerCase()) {
+        score += 4;
+      }
+    } else if (hitStreetTokens.has(t)) {
+      score += 2;
+    }
+  }
+
+  // Query token overlap
+  for (const t of queryTokens) {
+    if (t.length >= 4 && (hitNameTokens.has(t) || hitStreetTokens.has(t))) {
+      score += 1;
+    }
+  }
+
+  // Bonus when Photon returns an exact house number / shop / amenity node
+  if (hit.housenumber) score += 1.5;
+  if (hit.osmKey === 'shop' || hit.osmKey === 'tourism' || hit.osmKey === 'historic' || hit.osmKey === 'amenity') {
+    score += 1.5;
+  }
+
+  // City agreement
+  if (cand.city && hit.city && tokenize(cand.city)[0] === tokenize(hit.city)[0]) {
+    score += 2;
+  }
+
+  // Proximity bonus
+  if (hasCandCoords) {
+    if (distKm <= 2) score += 3;
+    else if (distKm <= 15) score += 2;
+    else if (distKm <= 50) score += 1;
+  }
+
+  if (matchedPlaceTokens === 0 && streetTokens.length === 0) {
+    score -= 3;
+  }
+
+  return { rejected: false, score, distKm };
+}
+
+export function applyGroundingSnap(candidate, match) {
+  if (!candidate || !match || typeof match.lat !== 'number' || typeof match.lon !== 'number') {
+    return candidate;
+  }
+
+  const originalLat = candidate.lat;
+  const originalLon = candidate.lon;
+  const snappedDistanceKm = (typeof originalLat === 'number' && typeof originalLon === 'number')
+    ? haversineKm(originalLat, originalLon, match.lat, match.lon)
+    : 0;
+
+  let tightenedRadius = candidate.radiusKm || 1;
+  if (match.housenumber || match.osmKey === 'shop' || match.osmKey === 'tourism' || match.osmKey === 'historic' || match.source === 'Wikipedia') {
+    tightenedRadius = Math.min(tightenedRadius, 0.04); // ~40 meters
+  } else if (match.street) {
+    tightenedRadius = Math.min(tightenedRadius, 0.25); // ~250 meters
+  }
+
+  const streetAddr = [match.street, match.housenumber].filter(Boolean).join(' ') || candidate.streetAddress || null;
+  const countryCode = match.countryCode || candidate.countryCode || null;
+
+  return {
+    ...candidate,
+    lat: match.lat,
+    lon: match.lon,
+    coordinates: buildCoordinateDetails(match.lat, match.lon),
+    radiusKm: Number(tightenedRadius.toFixed(2)) || 0.04,
+    streetAddress: streetAddr,
+    city: match.city || candidate.city || null,
+    country: match.country || candidate.country || null,
+    countryCode,
+    flag: countryCode ? countryCodeToFlag(countryCode) : candidate.flag,
+    grounding: {
+      verified: true,
+      source: match.source,
+      matchedName: match.name || candidate.placeName,
+      matchedAddress: match.formattedLabel,
+      housenumber: match.housenumber || null,
+      street: match.street || null,
+      postcode: match.postcode || null,
+      snappedDistanceKm,
+      originalLat,
+      originalLon
+    }
+  };
+}
+
+/**
+ * Grounds AI Vision candidates against OpenStreetMap (Photon) and Wikipedia GeoSearch.
+ * Returns { candidates, allHits } with bestMatch attached and top verified candidates ready to snap.
+ */
+export async function groundVisionCandidates(candidates = [], fetchImpl = fetch) {
+  if (!Array.isArray(candidates) || candidates.length === 0) {
+    return { candidates: [], allHits: [] };
+  }
+
+  const enriched = [];
+  const allHits = [];
+
+  for (let i = 0; i < Math.min(candidates.length, 3); i++) {
+    const cand = candidates[i];
+    const queries = buildCandidateQueries(cand);
+    if (queries.length === 0) {
+      enriched.push(cand);
+      continue;
+    }
+
+    const queryTokens = tokenize(queries.join(' '));
+    const rawHits = [];
+
+    // Run Photon queries in parallel for this candidate
+    const photonBatches = await Promise.all(
+      queries.map((q) => queryPhoton(q, cand.lat, cand.lon, fetchImpl))
+    );
+    for (const batch of photonBatches) {
+      rawHits.push(...batch);
+    }
+
+    // Also query Wikipedia for the primary query (helpful for monuments, bridges, towers, museums)
+    const wikiHits = await queryWikipediaGeo(queries[0], fetchImpl);
+    rawHits.push(...wikiHits);
+
+    // Deduplicate hits by rounded lat/lon + name
+    const seen = new Set();
+    const scoredHits = [];
+    for (const hit of rawHits) {
+      const dedupKey = `${hit.lat.toFixed(4)},${hit.lon.toFixed(4)}:${(hit.name || '').toLowerCase()}`;
+      if (seen.has(dedupKey)) continue;
+      seen.add(dedupKey);
+
+      const { rejected, score, distKm } = scoreGroundingHit(cand, hit, queryTokens);
+      if (rejected) continue;
+      scoredHits.push({ ...hit, score, distKm });
+    }
+
+    scoredHits.sort((a, b) => b.score - a.score || (a.distKm ?? 999) - (b.distKm ?? 999));
+    const topHits = scoredHits.slice(0, 4);
+    allHits.push(...topHits.map((h) => ({ candidateRank: cand.rank, ...h })));
+
+    const best = topHits[0];
+    if (best && best.score >= 5.5) {
+      enriched.push({
+        ...applyGroundingSnap(cand, best),
+        groundingHits: topHits
+      });
+    } else {
+      enriched.push({
+        ...cand,
+        groundingHits: topHits
+      });
+    }
+  }
+
+  // Append any remaining candidates untouched
+  for (let i = 3; i < candidates.length; i++) {
+    enriched.push(candidates[i]);
+  }
+
+  return { candidates: enriched, allHits };
+}

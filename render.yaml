@@ -1,0 +1,19 @@
+services:
+  - type: web
+    name: international-photo-locator
+    runtime: node
+    plan: free
+    buildCommand: npm install && npm run generate-samples
+    startCommand: npm start
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: HOST
+        value: 0.0.0.0
+      - key: GEMINI_VISION_MODEL
+        value: gemini-3-flash-preview
+      - key: SCAN_RATE_LIMIT_MAX
+        value: "25"
+      - key: GEMINI_API_KEY
+        sync: false

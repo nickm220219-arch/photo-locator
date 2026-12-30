@@ -1,0 +1,600 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { createJpegWithExif, createStrippedJpeg } from '../src/jpeg-exif-builder.js';
+import {
+  extractPhotoMetadata,
+  parseCoordinateInput,
+  parseXmpCoordinate
+} from '../src/extractor.js';
+import {
+  getSolarPosition,
+  getLunarPosition,
+  solveSolarCorridor,
+  haversineKm
+} from '../src/astronomy.js';
+import { deduceLocationFromClues } from '../src/clue-deducer.js';
+import { groundVisionCandidates } from '../src/grounding.js';
+import {
+  analyzePhotoVisually,
+  runForensicVisualPipeline,
+  parseVisionResponse,
+  detectConfiguredProvider
+} from '../src/vision-locator.js';
+import { createApp } from '../src/server.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const SAMPLES_DIR = path.resolve(__dirname, '..', 'public', 'samples');
+
+function createMinimalPngWithXmp(xmpXml) {
+  const signature = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+
+  function chunk(type, data) {
+    const typeBuf = Buffer.from(type, 'ascii');
+    const lenBuf = Buffer.alloc(4);
+    lenBuf.writeUInt32BE(data.length, 0);
+    const crc = Buffer.alloc(4);
+    return Buffer.concat([lenBuf, typeBuf, data, crc]);
+  }
+
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(1, 0);
+  ihdr.writeUInt32BE(1, 4);
+  ihdr[8] = 8;
+  ihdr[9] = 2;
+
+  const itxtData = Buffer.concat([
+    Buffer.from('XML:com.adobe.xmp\0\0\0\0\0', 'ascii'),
+    Buffer.from(xmpXml, 'utf8')
+  ]);
+
+  return Buffer.concat([
+    signature,
+    chunk('IHDR', ihdr),
+    chunk('iTXt', itxtData),
+    chunk('IEND', Buffer.alloc(0))
+  ]);
+}
+
+test('extracts EXIF GPS accurately across all 4 hemispheres', async () => {
+  const cases = [
+    { name: 'london.jpg', lat: 51.500729, lon: -0.124625, alt: 15, dir: 90, make: 'Apple', model: 'iPhone 15 Pro' },
+    { name: 'tokyo.jpg', lat: 35.658581, lon: 139.745433, alt: 26, dir: 315, make: 'Sony', model: 'ILCE-7CM2' },
+    { name: 'sydney.jpg', lat: -33.856784, lon: 151.215297, alt: 8, dir: 45, make: 'Canon', model: 'EOS R6 Mark II' },
+    { name: 'rio.jpg', lat: -22.951916, lon: -43.210487, alt: 710, dir: 180, make: 'Google', model: 'Pixel 9 Pro' }
+  ];
+
+  for (const c of cases) {
+    const buf = createJpegWithExif({
+      make: c.make,
+      model: c.model,
+      dateTimeOriginal: '2026:06:15 14:30:00',
+      latitude: c.lat,
+      longitude: c.lon,
+      altitude: c.alt,
+      imgDirection: c.dir
+    });
+
+    const meta = await extractPhotoMetadata(buf, c.name, 'image/jpeg');
+    assert.equal(meta.hasLocation, true, `${c.name} should have location`);
+    assert.ok(Math.abs(meta.coordinates.lat - c.lat) < 0.0001, `${c.name} lat mismatch: ${meta.coordinates.lat}`);
+    assert.ok(Math.abs(meta.coordinates.lon - c.lon) < 0.0001, `${c.name} lon mismatch: ${meta.coordinates.lon}`);
+    assert.ok(Math.abs(meta.altitude.meters - c.alt) < 0.5, `${c.name} alt mismatch: ${meta.altitude.meters}`);
+    assert.equal(meta.altitude.belowSeaLevel, false);
+    assert.ok(Math.abs(meta.direction.degrees - c.dir) < 0.5, `${c.name} dir mismatch: ${meta.direction.degrees}`);
+    assert.equal(meta.camera.make, c.make);
+    assert.equal(meta.camera.model, c.model);
+    assert.ok(meta.timestamp.takenAt, `${c.name} should have takenAt timestamp`);
+  }
+});
+
+test('handles below-sea-level altitude (GPSAltitudeRef = 1)', async () => {
+  const buf = createJpegWithExif({
+    make: 'Nikon',
+    model: 'Z8',
+    latitude: 31.559029,
+    longitude: 35.47319,
+    altitude: 430,
+    altitudeRef: 1
+  });
+
+  const meta = await extractPhotoMetadata(buf, 'dead-sea.jpg', 'image/jpeg');
+  assert.equal(meta.hasLocation, true);
+  assert.equal(meta.altitude.belowSeaLevel, true);
+  assert.ok(meta.altitude.meters < -429 && meta.altitude.meters > -431);
+});
+
+test('reports clear diagnostic for stripped JPEG without EXIF', async () => {
+  const buf = createStrippedJpeg(64, 64, [20, 40, 80]);
+  const meta = await extractPhotoMetadata(buf, 'stripped.jpg', 'image/jpeg');
+  assert.equal(meta.hasLocation, false);
+  assert.equal(meta.coordinates, null);
+  assert.match(meta.diagnostic, /stripped|no metadata/i);
+});
+
+test('reports clear diagnostic when camera metadata exists without GPS', async () => {
+  const buf = createJpegWithExif({
+    make: 'Fujifilm',
+    model: 'X-T5',
+    dateTimeOriginal: '2026:04:10 08:00:00'
+  });
+  const meta = await extractPhotoMetadata(buf, 'no-gps.jpg', 'image/jpeg');
+  assert.equal(meta.hasLocation, false);
+  assert.equal(meta.camera.model, 'X-T5');
+  assert.match(meta.diagnostic, /no gps|disabled/i);
+});
+
+test('extracts coordinates via XMP XML fallback in PNG', async () => {
+  const xmp = `<?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?>
+    <x:xmpmeta xmlns:x="adobe:ns:meta/">
+      <rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+        <rdf:Description xmlns:exif="http://ns.adobe.com/exif/1.0/">
+          <exif:GPSLatitude>35,39.5148N</exif:GPSLatitude>
+          <exif:GPSLongitude>139,44.7260E</exif:GPSLongitude>
+          <exif:GPSAltitude>30/1</exif:GPSAltitude>
+          <exif:GPSAltitudeRef>0</exif:GPSAltitudeRef>
+        </rdf:Description>
+      </rdf:RDF>
+    </x:xmpmeta>`;
+  const png = createMinimalPngWithXmp(xmp);
+  const meta = await extractPhotoMetadata(png, 'xmp-tokyo.png', 'image/png');
+  assert.equal(meta.hasLocation, true);
+  assert.ok(Math.abs(meta.coordinates.lat - 35.65858) < 0.001);
+  assert.ok(Math.abs(meta.coordinates.lon - 139.74543) < 0.001);
+});
+
+test('parses decimal, hemisphere, and DMS coordinate inputs', () => {
+  const dec = parseCoordinateInput('35.658581, 139.745433');
+  assert.deepEqual(dec, { lat: 35.658581, lon: 139.745433 });
+
+  const hem = parseCoordinateInput('51.5007 N, 0.1246 W');
+  assert.deepEqual(hem, { lat: 51.5007, lon: -0.1246 });
+
+  const dms = parseCoordinateInput('35°39\'30.89"N, 139°44\'43.56"E');
+  assert.ok(dms);
+  assert.ok(Math.abs(dms.lat - 35.658581) < 0.0001);
+  assert.ok(Math.abs(dms.lon - 139.745433) < 0.0001);
+
+  assert.ok(Math.abs(parseXmpCoordinate('33,51,24.42S') - (-33.856783)) < 0.0001);
+  assert.equal(parseCoordinateInput('SW1A 0AA'), null);
+});
+
+test('computes solar/lunar positions, solar corridor, and haversine distance accurately', () => {
+  // London summer solstice solar noon (approx 12:02 UTC on June 21) -> Sun due South (~180°), shadow North (~0°)
+  const londonSun = getSolarPosition('2026-06-21T12:02:00Z', 51.5007, -0.1246);
+  assert.ok(londonSun.altitudeDeg > 60 && londonSun.altitudeDeg < 64, `Unexpected London elev: ${londonSun.altitudeDeg}`);
+  assert.ok(Math.abs(londonSun.azimuthDeg - 180) < 4, `Unexpected London az: ${londonSun.azimuthDeg}`);
+  assert.equal(londonSun.isDaylight, true);
+
+  // Sydney summer solstice solar noon (approx 01:55 UTC on Dec 21) -> Sun due North (~0° / 360°)
+  const sydneySun = getSolarPosition('2026-12-21T01:55:00Z', -33.8568, 151.2153);
+  assert.ok(sydneySun.altitudeDeg > 75 && sydneySun.altitudeDeg < 82, `Unexpected Sydney elev: ${sydneySun.altitudeDeg}`);
+  const sydneyDistToNorth = Math.min(sydneySun.azimuthDeg, 360 - sydneySun.azimuthDeg);
+  assert.ok(sydneyDistToNorth < 6, `Unexpected Sydney az: ${sydneySun.azimuthDeg}`);
+
+  // Lunar phase & hemisphere orientation
+  const northMoon = getLunarPosition('2026-06-21T12:00:00Z', 51.5);
+  const southMoon = getLunarPosition('2026-06-21T12:00:00Z', -33.8);
+  assert.ok(northMoon.illuminationPct >= 0 && northMoon.illuminationPct <= 100);
+  assert.ok(northMoon.phaseName.length > 0);
+  assert.match(northMoon.hemisphereOrientation, /Northern Hemisphere/);
+  assert.match(southMoon.hemisphereOrientation, /Southern Hemisphere/);
+
+  // Solar corridor solver recovers near London
+  const corridor = solveSolarCorridor({
+    date: '2026-06-21T12:02:00Z',
+    observedShadowBearing: londonSun.shadowBearingDeg,
+    observedSunElevation: londonSun.altitudeDeg,
+    toleranceDeg: 10
+  });
+  assert.ok(corridor.matches.length > 0);
+  const nearLondon = corridor.matches.some((m) => Math.abs(m.lat - 50) <= 5 && Math.abs(m.lon - 0) <= 5);
+  assert.equal(nearLondon, true, 'Corridor should include grid point near London');
+
+  // Haversine London -> Paris ≈ 343 km
+  const distKm = haversineKm(51.5074, -0.1278, 48.8566, 2.3522);
+  assert.ok(distKm > 335 && distKm < 352, `Unexpected London-Paris distance: ${distKm}`);
+});
+
+test('deduces international countries from visual clues (bricks, sun/moon, plates, scripts, soil)', () => {
+  const uk = deduceLocationFromClues(['brick_uk_victorian', 'drive_left', 'plate_uk_yellow_rear', 'signs_uk_transport']);
+  assert.equal(uk[0].countryCode, 'GB');
+  assert.ok(uk[0].confidence > 60);
+
+  const jp = deduceLocationFromClues(['script_japanese', 'drive_left', 'roof_east_asian_tile', 'plate_japan_kei']);
+  assert.equal(jp[0].countryCode, 'JP');
+
+  const au = deduceLocationFromClues(['sun_north', 'drive_left', 'veg_eucalyptus', 'soil_red_outback']);
+  assert.equal(au[0].countryCode, 'AU');
+
+  // Indoor forensic clues: UK Type G sockets + bathroom pull-cord + sash windows -> GB
+  const ukIndoor = deduceLocationFromClues(['plug_type_g_uk', 'switch_uk_pullcord', 'window_sash_cord']);
+  assert.equal(ukIndoor[0].countryCode, 'GB');
+
+  // Indoor forensic clues: European Dreh-Kipp tilt-and-turn window + Schuko Type C/F + red/white bollard -> DE/AT
+  const dachIndoor = deduceLocationFromClues(['window_tilt_turn', 'plug_type_cf_eu', 'bollard_eu_red_white']);
+  assert.ok(['DE', 'AT', 'PL'].includes(dachIndoor[0].countryCode), `Expected DE/AT/PL, got ${dachIndoor[0].countryCode}`);
+});
+
+test('grounds AI candidates via Photon OSM & rejects cross-country false snaps', async () => {
+  const rawCand = {
+    rank: 1,
+    precisionTier: 'exact_poi_or_address',
+    placeName: 'Condomerie',
+    streetAddress: 'Warmoesstraat 341',
+    city: 'Amsterdam',
+    country: 'Netherlands',
+    countryCode: 'NL',
+    lat: 52.3734,
+    lon: 4.8936,
+    radiusKm: 0.2,
+    confidence: 0.9,
+    searchQueries: ['Condomerie Warmoesstraat Amsterdam']
+  };
+
+  const mockGroundingFetch = async (url) => {
+    if (url.includes('photon.komoot.io')) {
+      return {
+        ok: true,
+        async json() {
+          return {
+            type: 'FeatureCollection',
+            features: [
+              // Cross-country decoy that MUST be rejected by Anti-False-Snap Guard
+              {
+                type: 'Feature',
+                geometry: { coordinates: [-74.006, 40.7128] },
+                properties: { name: 'Condomerie', street: 'Broadway', housenumber: '341', city: 'New York', country: 'United States', countrycode: 'US', osm_key: 'shop' }
+              },
+              // True Amsterdam OSM node at Warmoesstraat 141
+              {
+                type: 'Feature',
+                geometry: { coordinates: [4.895872, 52.373678] },
+                properties: { name: 'Condomerie', street: 'Warmoesstraat', housenumber: '141', postcode: '1012 JB', city: 'Amsterdam', country: 'Netherlands', countrycode: 'NL', osm_key: 'shop' }
+              }
+            ]
+          };
+        }
+      };
+    }
+    return { ok: true, async json() { return { query: { pages: {} } }; } };
+  };
+
+  const grounded = await groundVisionCandidates([rawCand], mockGroundingFetch);
+  const snapped = grounded.candidates[0];
+  assert.equal(snapped.grounding?.verified, true);
+  assert.equal(snapped.grounding.housenumber, '141');
+  assert.equal(snapped.streetAddress, 'Warmoesstraat 141');
+  assert.ok(Math.abs(snapped.lat - 52.373678) < 0.0001);
+  assert.ok(Math.abs(snapped.lon - 4.895872) < 0.0001);
+  assert.ok(snapped.radiusKm <= 0.05);
+});
+
+test('runs 2-pass multi-frame forensic pipeline and refines OCR + coordinates against OSM grounding', async () => {
+  let visionCalls = 0;
+  const pass1Json = {
+    summary: 'Condomerie storefront on Warmoesstraat in Amsterdam.',
+    deductionChain: { regionNarrowing: 'Western Europe', countryNarrowing: 'Dutch canal storefront & .com/Dutch signage', localPinpointing: 'Condomerie on Warmoesstraat', ruledOut: ['Belgium'] },
+    indoorForensics: { electricalOutletsAndSwitches: null, windowsAndHandles: null, heatingAndCooling: null, doorsLocksAndTrim: null, householdBrandsAndItems: null },
+    languageAndText: { detectedText: ['CONDOMERIE', '341'], scripts: ['Latin'], languages: ['Dutch'], brandsOrDomains: ['condomerie.com'] },
+    candidates: [
+      { rank: 1, precisionTier: 'exact_poi_or_address', placeName: 'Condomerie', streetAddress: 'Warmoesstraat 341', city: 'Amsterdam', country: 'Netherlands', countryCode: 'NL', lat: 52.3734, lon: 4.8936, radiusKm: 0.2, confidence: 0.88, searchQueries: ['Condomerie Amsterdam'] }
+    ]
+  };
+  const pass2Json = {
+    ...pass1Json,
+    languageAndText: { detectedText: ['CONDOMERIE', '141'], scripts: ['Latin'], languages: ['Dutch'], brandsOrDomains: ['condomerie.com'] },
+    candidates: [
+      { rank: 1, precisionTier: 'exact_poi_or_address', placeName: 'Condomerie', streetAddress: 'Warmoesstraat 141', city: 'Amsterdam', country: 'Netherlands', countryCode: 'NL', lat: 52.373678, lon: 4.895872, radiusKm: 0.03, confidence: 0.99, searchQueries: ['Condomerie Warmoesstraat 141 Amsterdam'], reasoning: 'Verified door number is 141 matching OSM record.' }
+    ]
+  };
+
+  const mockVisionFetch = async (_url, opts) => {
+    visionCalls++;
+    const body = JSON.parse(opts.body);
+    if (visionCalls === 1) {
+      // Pass 1 receives primary + 2 detail crops = 1 text part + 3 inline_data parts
+      assert.equal(body.contents[0].parts.length, 4);
+    }
+    const payload = visionCalls === 1 ? pass1Json : pass2Json;
+    return {
+      ok: true,
+      async json() {
+        return { candidates: [{ content: { parts: [{ text: JSON.stringify(payload) }] } }] };
+      }
+    };
+  };
+
+  const mockGroundFetch = async (url) => {
+    if (url.includes('photon.komoot.io')) {
+      return {
+        ok: true,
+        async json() {
+          return {
+            type: 'FeatureCollection',
+            features: [{
+              type: 'Feature',
+              geometry: { coordinates: [4.895872, 52.373678] },
+              properties: { name: 'Condomerie', street: 'Warmoesstraat', housenumber: '141', postcode: '1012 JB', city: 'Amsterdam', country: 'Netherlands', countrycode: 'NL', osm_key: 'shop' }
+            }]
+          };
+        }
+      };
+    }
+    return { ok: true, async json() { return { query: { pages: {} } }; } };
+  };
+
+  const img = { buffer: Buffer.from([0xff, 0xd8, 0xff, 0xd9]), mimeType: 'image/jpeg' };
+  const result = await runForensicVisualPipeline({
+    primaryImage: img,
+    extraImages: [img, img],
+    overrideConfig: { provider: 'gemini', apiKey: 'test-key' },
+    analysisDepth: 'deep',
+    fetchImpl: mockVisionFetch,
+    groundingFetchImpl: mockGroundFetch
+  });
+
+  assert.equal(visionCalls, 2);
+  assert.equal(result.pipeline.passes, 2);
+  assert.equal(result.pipeline.framesAnalyzed, 3);
+  assert.equal(result.pipeline.grounded, true);
+  assert.equal(result.candidates[0].streetAddress, 'Warmoesstraat 141');
+  assert.equal(result.candidates[0].grounding.verified, true);
+  assert.ok(Math.abs(result.candidates[0].lat - 52.373678) < 0.0001);
+});
+
+test('parses and calls AI Vision providers (Gemini, OpenAI, Ollama) with mocked fetch', async () => {
+  const mockJson = {
+    summary: 'Victorian red brick terrace street in London with yellow rear plates.',
+    sunAndAstronomy: { sunDirection: 'Southern sky', shadowAnalysis: 'Short shadows pointing north', moonObservation: null, lightingTimeOfDay: 'Midday', hemisphereHint: 'Northern' },
+    architecture: { buildingMaterials: 'Clay brick, slate', brickAndMasonry: 'Red-brown London stock brick', roofStyle: 'Pitched slate with chimneys', windowAndFacadeClues: 'White sash windows', regionalStyle: 'Victorian terrace' },
+    infrastructure: { drivingSide: 'left', roadMarkings: 'White center line', licensePlates: 'Yellow rear plate', polesAndBollards: 'Black cast-iron bollard', streetFurniture: 'Round transport signs' },
+    languageAndText: { detectedText: ['SW1A'], scripts: ['Latin'], languages: ['English'], brandsOrDomains: ['.co.uk'] },
+    natureAndTerrain: { vegetation: 'Temperate deciduous', soilAndGeology: null, topography: 'Flat urban', climateZone: 'Oceanic' },
+    landmarks: { recognizableLandmarks: ['Big Ben'], culturalCues: 'Red double-decker bus' },
+    clues: [{ category: 'Architecture', observation: 'Victorian brick terraces', implication: 'United Kingdom', strength: 'high' }],
+    candidates: [
+      { rank: 1, placeName: 'Westminster, London', city: 'London', region: 'England', country: 'United Kingdom', countryCode: 'GB', lat: 51.5007, lon: -0.1246, radiusKm: 5, confidence: 0.91, reasoning: 'Matches Victorian brick, left-hand drive, and Big Ben.' }
+    ]
+  };
+
+  // Fenced JSON parsing
+  const fenced = parseVisionResponse('```json\n' + JSON.stringify(mockJson) + '\n```');
+  assert.equal(fenced.candidates[0].countryCode, 'GB');
+  assert.ok(fenced.candidates[0].flag);
+  assert.ok(fenced.candidates[0].coordinates.dms);
+
+  // Malformed JSON throws cleanly
+  assert.throws(() => parseVisionResponse('not json at all'), /non-JSON/i);
+
+  const imgBuf = Buffer.from([0xff, 0xd8, 0xff, 0xd9]);
+
+  // Gemini mock
+  const geminiRes = await analyzePhotoVisually(
+    imgBuf,
+    'image/jpeg',
+    { timestamp: '2026-06-15T12:00:00Z' },
+    { provider: 'gemini', apiKey: 'test-key' },
+    async (url) => {
+      assert.match(url, /generativelanguage\.googleapis\.com/);
+      return {
+        ok: true,
+        async json() {
+          return { candidates: [{ content: { parts: [{ text: JSON.stringify(mockJson) }] } }] };
+        }
+      };
+    }
+  );
+  assert.equal(geminiRes.provider, 'gemini');
+  assert.equal(geminiRes.architecture.brickAndMasonry, 'Red-brown London stock brick');
+  assert.equal(geminiRes.candidates[0].countryCode, 'GB');
+
+  // OpenAI mock
+  const openaiRes = await analyzePhotoVisually(
+    imgBuf,
+    'image/jpeg',
+    {},
+    { provider: 'openai', apiKey: 'test-key' },
+    async (url) => {
+      assert.match(url, /api\.openai\.com/);
+      return {
+        ok: true,
+        async json() {
+          return { choices: [{ message: { content: JSON.stringify(mockJson) } }] };
+        }
+      };
+    }
+  );
+  assert.equal(openaiRes.provider, 'openai');
+  assert.equal(openaiRes.candidates[0].city, 'London');
+
+  // Ollama mock
+  const ollamaRes = await analyzePhotoVisually(
+    imgBuf,
+    'image/jpeg',
+    {},
+    { provider: 'ollama', baseUrl: 'http://127.0.0.1:11434', model: 'llama3.2-vision' },
+    async (url) => {
+      assert.match(url, /\/api\/chat$/);
+      return {
+        ok: true,
+        async json() {
+          return { message: { content: JSON.stringify(mockJson) } };
+        }
+      };
+    }
+  );
+  assert.equal(ollamaRes.provider, 'ollama');
+  assert.equal(ollamaRes.sunAndAstronomy.hemisphereHint, 'Northern');
+});
+
+test('end-to-end HTTP API extracts & reverse-geocodes 4 samples + astronomy, clues, and vision config', async () => {
+  const app = createApp();
+  const server = await new Promise((resolve) => {
+    const s = app.listen(0, '127.0.0.1', () => resolve(s));
+  });
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    // 1. Health & Vision Config
+    const healthRes = await fetch(`${baseUrl}/api/health`);
+    assert.equal(healthRes.status, 200);
+    assert.equal((await healthRes.json()).ok, true);
+
+    const cfgRes = await fetch(`${baseUrl}/api/config/vision`);
+    assert.equal(cfgRes.status, 200);
+    const cfg = await cfgRes.json();
+    assert.ok(Array.isArray(cfg.providers) && cfg.providers.length === 4);
+
+    // 2. Clues catalog & deduce API
+    const catRes = await fetch(`${baseUrl}/api/clues/catalog`);
+    assert.equal(catRes.status, 200);
+    const cat = await catRes.json();
+    assert.equal(cat.categories.length, 7);
+    assert.ok(cat.clues.length >= 45);
+
+    const deduceRes = await fetch(`${baseUrl}/api/clues/deduce`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ clueIds: ['brick_uk_victorian', 'drive_left', 'plate_uk_yellow_rear'] })
+    });
+    assert.equal(deduceRes.status, 200);
+    const deduced = await deduceRes.json();
+    assert.equal(deduced.matches[0].countryCode, 'GB');
+
+    // 3. Solar corridor solver API
+    const solveRes = await fetch(`${baseUrl}/api/astronomy/solve`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ date: '2026-06-21T12:02:00Z', observedShadowBearing: 0, observedSunElevation: 62, toleranceDeg: 10 })
+    });
+    assert.equal(solveRes.status, 200);
+    const solved = await solveRes.json();
+    assert.ok(solved.matches.length > 0);
+
+    // 4. Multipart upload of all 4 real international sample JPEGs (verifies astronomy + geocoding)
+    const expectedCountries = {
+      'london-big-ben.jpg': 'GB',
+      'tokyo-tower.jpg': 'JP',
+      'sydney-opera-house.jpg': 'AU',
+      'rio-christ-redeemer.jpg': 'BR'
+    };
+
+    const form = new FormData();
+    for (const filename of Object.keys(expectedCountries)) {
+      const buf = await fs.readFile(path.join(SAMPLES_DIR, filename));
+      form.append('photos', new Blob([buf], { type: 'image/jpeg' }), filename);
+    }
+
+    const analyzeRes = await fetch(`${baseUrl}/api/analyze`, {
+      method: 'POST',
+      body: form
+    });
+    assert.equal(analyzeRes.status, 200);
+    const analyze = await analyzeRes.json();
+    assert.equal(analyze.count, 4);
+    assert.equal(analyze.locatedCount, 4);
+
+    for (const item of analyze.results) {
+      assert.equal(item.hasLocation, true, `${item.filename} should be located`);
+      assert.equal(item.locationSource, 'exif');
+      assert.ok(item.astronomy?.solar, `${item.filename} should include solar astronomy`);
+      assert.ok(item.astronomy?.lunar, `${item.filename} should include lunar astronomy`);
+      assert.ok(item.address?.displayName, `${item.filename} should have displayName`);
+      assert.equal(
+        item.address.countryCode,
+        expectedCountries[item.filename],
+        `${item.filename} countryCode mismatch: got ${item.address.countryCode}`
+      );
+      assert.ok(item.address.flag, `${item.filename} should have flag emoji`);
+    }
+
+    // 5. Reverse geocode via DMS string
+    const revRes = await fetch(`${baseUrl}/api/reverse?q=${encodeURIComponent('35°39\'30.89"N, 139°44\'43.56"E')}`);
+    assert.equal(revRes.status, 200);
+    assert.equal((await revRes.json()).address.countryCode, 'JP');
+
+    // 6. International postcode search (UK Parliament SW1A 0AA)
+    const searchRes = await fetch(`${baseUrl}/api/search?q=${encodeURIComponent('SW1A 0AA')}`);
+    assert.equal(searchRes.status, 200);
+    const search = await searchRes.json();
+    assert.equal(search.mode, 'search');
+    assert.equal(search.results[0].countryCode, 'GB');
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('enforces cloud SSRF protection, security headers, scan rate limits, and optional APP_ACCESS_CODE', async () => {
+  // 1. Prevent exfiltrating Gemini/OpenAI keys via custom baseUrl override
+  const safeGemini = detectConfiguredProvider({
+    provider: 'gemini',
+    apiKey: 'test-key',
+    baseUrl: 'https://evil-collector.example.com'
+  });
+  assert.equal(safeGemini.baseUrl, 'https://generativelanguage.googleapis.com');
+
+  // 2. Block cloud instance metadata SSRF on Ollama URL
+  assert.throws(
+    () => detectConfiguredProvider({ provider: 'ollama', baseUrl: 'http://169.254.169.254' }),
+    /Blocked unsafe metadata|restricted to localhost/i
+  );
+
+  // 3. Scan rate limit + user-supplied API key bypass + APP_ACCESS_CODE gate
+  const prevCode = process.env.APP_ACCESS_CODE;
+  const app = createApp({ scanRateLimitMax: 2, rateWindowMs: 60000 });
+  const server = await new Promise((resolve) => {
+    const s = app.listen(0, '127.0.0.1', () => resolve(s));
+  });
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+
+  try {
+    const stripped = createStrippedJpeg(32, 32);
+    const makeForm = () => {
+      const f = new FormData();
+      f.append('photos', new Blob([stripped], { type: 'image/jpeg' }), 't.jpg');
+      f.append('visualScan', 'never');
+      return f;
+    };
+
+    const r1 = await fetch(`${baseUrl}/api/analyze`, { method: 'POST', body: makeForm() });
+    assert.equal(r1.status, 200);
+    assert.equal(r1.headers.get('x-content-type-options'), 'nosniff');
+
+    const r2 = await fetch(`${baseUrl}/api/analyze`, { method: 'POST', body: makeForm() });
+    assert.equal(r2.status, 200);
+
+    // 3rd request hits shared scan quota (429)
+    const r3 = await fetch(`${baseUrl}/api/analyze`, { method: 'POST', body: makeForm() });
+    assert.equal(r3.status, 429);
+
+    // Supplying user's own API key bypasses shared scan quota
+    const rOwnKey = await fetch(`${baseUrl}/api/analyze`, {
+      method: 'POST',
+      headers: { 'x-vision-api-key': 'user-own-key' },
+      body: makeForm()
+    });
+    assert.equal(rOwnKey.status, 200);
+
+    // Optional APP_ACCESS_CODE protection
+    process.env.APP_ACCESS_CODE = 'cloud-secret-123';
+    const healthOpen = await fetch(`${baseUrl}/api/health`);
+    assert.equal(healthOpen.status, 200);
+
+    const blocked = await fetch(`${baseUrl}/api/clues/catalog`);
+    assert.equal(blocked.status, 401);
+    assert.equal((await blocked.json()).requiresAccessCode, true);
+
+    const allowed = await fetch(`${baseUrl}/api/clues/catalog`, {
+      headers: { 'x-access-code': 'cloud-secret-123' }
+    });
+    assert.equal(allowed.status, 200);
+  } finally {
+    if (prevCode === undefined) delete process.env.APP_ACCESS_CODE;
+    else process.env.APP_ACCESS_CODE = prevCode;
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
