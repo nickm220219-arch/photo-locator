@@ -83,14 +83,35 @@ function segment(marker, payload) {
 }
 
 /**
- * Generates a valid baseline YCbCr 4:4:4 JFIF JPEG of a solid RGB color.
+ * Generates a valid baseline YCbCr 4:4:4 JFIF JPEG.
+ * Supports either a solid `[r, g, b]` color OR an array of vertical gradient stops `[[r1,g1,b1], [r2,g2,b2], ...]`
+ * for crisp, high-resolution scenic sample images.
  */
-export function createStrippedJpeg(width = 160, height = 100, color = [30, 58, 95]) {
-  const [r, g, b] = color;
-  // RGB -> YCbCr level-shifted to [-128, 127], scaled by 8 for 8x8 2D DCT DC term
-  const yVal = Math.max(-128, Math.min(127, Math.round(0.299 * r + 0.587 * g + 0.114 * b - 128)));
-  const cbVal = Math.max(-128, Math.min(127, Math.round(-0.168736 * r - 0.331264 * g + 0.5 * b)));
-  const crVal = Math.max(-128, Math.min(127, Math.round(0.5 * r - 0.418688 * g - 0.081312 * b)));
+export function createStrippedJpeg(width = 640, height = 400, color = [30, 58, 95]) {
+  const isGradient = Array.isArray(color[0]);
+  const stops = isGradient ? color : [color, color];
+
+  function rgbAtBlockRow(by, totalRows) {
+    if (!isGradient || stops.length < 2 || totalRows <= 1) return stops[0];
+    const t = Math.max(0, Math.min(1, by / (totalRows - 1))) * (stops.length - 1);
+    const idx = Math.min(stops.length - 2, Math.floor(t));
+    const frac = t - idx;
+    const a = stops[idx];
+    const b = stops[idx + 1];
+    return [
+      Math.round(a[0] + (b[0] - a[0]) * frac),
+      Math.round(a[1] + (b[1] - a[1]) * frac),
+      Math.round(a[2] + (b[2] - a[2]) * frac)
+    ];
+  }
+
+  function rgbToYCbCr(r, g, b) {
+    return [
+      Math.max(-128, Math.min(127, Math.round(0.299 * r + 0.587 * g + 0.114 * b - 128))),
+      Math.max(-128, Math.min(127, Math.round(-0.168736 * r - 0.331264 * g + 0.5 * b))),
+      Math.max(-128, Math.min(127, Math.round(0.5 * r - 0.418688 * g - 0.081312 * b)))
+    ];
+  }
 
   // Use DQT value 8 so DC coeff is simply the shifted sample value in [-128, 127]
   const qTable = Buffer.alloc(65);
@@ -137,16 +158,26 @@ export function createStrippedJpeg(width = 160, height = 100, color = [30, 58, 9
 
   const blocksX = Math.ceil(width / 8);
   const blocksY = Math.ceil(height / 8);
-  const totalBlocks = blocksX * blocksY;
 
   const bw = new BitWriter();
-  for (let i = 0; i < totalBlocks; i++) {
-    encodeDcDiff(bw, i === 0 ? yVal : 0);
-    bw.writeBits(0, 1); // EOB
-    encodeDcDiff(bw, i === 0 ? cbVal : 0);
-    bw.writeBits(0, 1); // EOB
-    encodeDcDiff(bw, i === 0 ? crVal : 0);
-    bw.writeBits(0, 1); // EOB
+  let prevY = 0;
+  let prevCb = 0;
+  let prevCr = 0;
+
+  for (let by = 0; by < blocksY; by++) {
+    const [r, g, b] = rgbAtBlockRow(by, blocksY);
+    const [yVal, cbVal, crVal] = rgbToYCbCr(r, g, b);
+    for (let bx = 0; bx < blocksX; bx++) {
+      encodeDcDiff(bw, yVal - prevY);
+      bw.writeBits(0, 1); // EOB
+      encodeDcDiff(bw, cbVal - prevCb);
+      bw.writeBits(0, 1); // EOB
+      encodeDcDiff(bw, crVal - prevCr);
+      bw.writeBits(0, 1); // EOB
+      prevY = yVal;
+      prevCb = cbVal;
+      prevCr = crVal;
+    }
   }
   const scanData = bw.flush();
 
@@ -347,8 +378,8 @@ export function buildExifPayload(options = {}) {
  */
 export function createJpegWithExif(options = {}) {
   const {
-    width = 160,
-    height = 100,
+    width = 640,
+    height = 400,
     color = [30, 58, 95],
     ...exifOptions
   } = options;

@@ -4,8 +4,9 @@ import { countryCodeToFlag } from './geocoder.js';
 
 const PHOTON_BASE = 'https://photon.komoot.io/api/';
 const WIKIPEDIA_BASE = 'https://en.wikipedia.org/w/api.php';
-const USER_AGENT = 'InternationalPhotoLocator/2.0 (local-desktop-tool)';
-const MAX_CACHE = 400;
+const OVERPASS_BASE = 'https://overpass-api.de/api/interpreter';
+const USER_AGENT = 'InternationalPhotoLocator/3.0 (forensic-geolocator)';
+const MAX_CACHE = 500;
 
 const groundingCache = new Map();
 
@@ -55,7 +56,7 @@ export async function queryPhoton(query, biasLat = null, biasLon = null, fetchIm
         'User-Agent': USER_AGENT,
         Accept: 'application/json'
       },
-      signal: AbortSignal.timeout(6000)
+      signal: AbortSignal.timeout(4500)
     });
     if (!res.ok) return [];
     const data = await res.json();
@@ -128,7 +129,7 @@ export async function queryWikipediaGeo(query, fetchImpl = fetch) {
         'User-Agent': USER_AGENT,
         Accept: 'application/json'
       },
-      signal: AbortSignal.timeout(6000)
+      signal: AbortSignal.timeout(4500)
     });
     if (!res.ok) return [];
     const data = await res.json();
@@ -278,6 +279,84 @@ function scoreGroundingHit(cand, hit, queryTokens) {
   return { rejected: false, score, distKm };
 }
 
+/**
+ * Queries OpenStreetMap Overpass API when 2+ store brands/chains are co-located in the same scene
+ * (e.g. a Sainsbury's within 130m of a Greggs or Boots inside a city/region) to pinpoint the exact high street!
+ */
+export async function queryOverpassCoLocatedBrands(brandA, brandB, centerLat, centerLon, searchRadiusKm = 30, fetchImpl = fetch) {
+  if (!brandA || !brandB || !Number.isFinite(centerLat) || !Number.isFinite(centerLon)) return [];
+  const cleanA = String(brandA).replace(/["\\]/g, '').trim();
+  const cleanB = String(brandB).replace(/["\\]/g, '').trim();
+  if (cleanA.length < 2 || cleanB.length < 2 || cleanA.toLowerCase() === cleanB.toLowerCase()) return [];
+
+  const radiusM = Math.max(1500, Math.min(45000, Math.round((searchRadiusKm || 25) * 1000)));
+  const cacheKey = `overpass:${cleanA.toLowerCase()}+${cleanB.toLowerCase()}@${centerLat.toFixed(2)},${centerLon.toFixed(2)}:${radiusM}`;
+  const cached = cacheGet(cacheKey);
+  if (cached) return cached;
+
+  const ql = `[out:json][timeout:4];
+(
+  nwr["name"~"${cleanA}",i](around:${radiusM},${centerLat},${centerLon});
+  nwr["brand"~"${cleanA}",i](around:${radiusM},${centerLat},${centerLon});
+)->.a;
+(
+  nwr(around.a:135)["name"~"${cleanB}",i];
+  nwr(around.a:135)["brand"~"${cleanB}",i];
+)->.b;
+out center 5 .b;`;
+
+  try {
+    const res = await fetchImpl(OVERPASS_BASE, {
+      method: 'POST',
+      headers: {
+        'User-Agent': USER_AGENT,
+        'Content-Type': 'application/x-www-form-urlencoded'
+      },
+      body: `data=${encodeURIComponent(ql)}`,
+      signal: AbortSignal.timeout(4500)
+    });
+    if (!res.ok) return [];
+    const data = await res.json();
+    const elements = Array.isArray(data?.elements) ? data.elements : [];
+
+    const hits = elements
+      .map((el) => {
+        const lat = Number(el.lat ?? el.center?.lat);
+        const lon = Number(el.lon ?? el.center?.lon);
+        if (!Number.isFinite(lat) || !Number.isFinite(lon)) return null;
+        const tags = el.tags || {};
+        const street = tags['addr:street'] || null;
+        const housenumber = tags['addr:housenumber'] || null;
+        const city = tags['addr:city'] || tags['addr:town'] || tags['addr:suburb'] || null;
+        const postcode = tags['addr:postcode'] || null;
+        const name = `${cleanA} + ${tags.name || cleanB} (Co-Located Intersection)`;
+        return {
+          source: 'OpenStreetMap (Multi-Store Intersection)',
+          name,
+          street,
+          housenumber,
+          postcode,
+          city,
+          state: null,
+          country: null,
+          countryCode: null,
+          osmKey: 'shop',
+          osmValue: 'co_located_brands',
+          type: 'intersection',
+          lat: Number(lat.toFixed(6)),
+          lon: Number(lon.toFixed(6)),
+          formattedLabel: [name, [street, housenumber].filter(Boolean).join(' '), postcode, city].filter(Boolean).join(', ')
+        };
+      })
+      .filter(Boolean);
+
+    cachePut(cacheKey, hits);
+    return hits;
+  } catch {
+    return [];
+  }
+}
+
 export function applyGroundingSnap(candidate, match) {
   if (!candidate || !match || typeof match.lat !== 'number' || typeof match.lon !== 'number') {
     return candidate;
@@ -329,38 +408,41 @@ export function applyGroundingSnap(candidate, match) {
  * Grounds AI Vision candidates against OpenStreetMap (Photon) and Wikipedia GeoSearch.
  * Returns { candidates, allHits } with bestMatch attached and top verified candidates ready to snap.
  */
-export async function groundVisionCandidates(candidates = [], fetchImpl = fetch) {
+export async function groundVisionCandidates(candidates = [], fetchImpl = fetch, detectedBrands = []) {
   if (!Array.isArray(candidates) || candidates.length === 0) {
     return { candidates: [], allHits: [] };
   }
 
-  const enriched = [];
-  const allHits = [];
+  const brandNames = (Array.isArray(detectedBrands) ? detectedBrands : [])
+    .map((b) => (typeof b === 'string' ? b : b?.name))
+    .filter(Boolean);
 
-  for (let i = 0; i < Math.min(candidates.length, 3); i++) {
-    const cand = candidates[i];
+  // Ground top 3 candidates in parallel for high speed
+  const topSlice = candidates.slice(0, 3);
+  const groundedResults = await Promise.all(topSlice.map(async (cand) => {
     const queries = buildCandidateQueries(cand);
-    if (queries.length === 0) {
-      enriched.push(cand);
-      continue;
+    const canTryBrandPair = brandNames.length >= 2
+      && typeof cand.lat === 'number' && typeof cand.lon === 'number'
+      && (cand.radiusKm || 50) <= 55;
+
+    if (queries.length === 0 && !canTryBrandPair) {
+      return { candidate: cand, topHits: [] };
     }
 
-    const queryTokens = tokenize(queries.join(' '));
-    const rawHits = [];
+    const queryTokens = tokenize([...queries, ...brandNames].join(' '));
 
-    // Run Photon queries in parallel for this candidate
-    const photonBatches = await Promise.all(
-      queries.map((q) => queryPhoton(q, cand.lat, cand.lon, fetchImpl))
-    );
-    for (const batch of photonBatches) {
-      rawHits.push(...batch);
-    }
+    const [photonBatches, wikiHits, overpassHits] = await Promise.all([
+      Promise.all(queries.map((q) => queryPhoton(q, cand.lat, cand.lon, fetchImpl))),
+      queries[0] ? queryWikipediaGeo(queries[0], fetchImpl) : Promise.resolve([]),
+      canTryBrandPair
+        ? queryOverpassCoLocatedBrands(brandNames[0], brandNames[1], cand.lat, cand.lon, Math.min(45, cand.radiusKm || 25), fetchImpl)
+        : Promise.resolve([])
+    ]);
 
-    // Also query Wikipedia for the primary query (helpful for monuments, bridges, towers, museums)
-    const wikiHits = await queryWikipediaGeo(queries[0], fetchImpl);
+    const rawHits = [...overpassHits];
+    for (const batch of photonBatches) rawHits.push(...batch);
     rawHits.push(...wikiHits);
 
-    // Deduplicate hits by rounded lat/lon + name
     const seen = new Set();
     const scoredHits = [];
     for (const hit of rawHits) {
@@ -370,28 +452,39 @@ export async function groundVisionCandidates(candidates = [], fetchImpl = fetch)
 
       const { rejected, score, distKm } = scoreGroundingHit(cand, hit, queryTokens);
       if (rejected) continue;
-      scoredHits.push({ ...hit, score, distKm });
+      // Extra boost for verified multi-store spatial intersection!
+      const finalScore = hit.osmValue === 'co_located_brands' ? Math.max(score, 7.5) : score;
+      scoredHits.push({ ...hit, score: finalScore, distKm });
     }
 
     scoredHits.sort((a, b) => b.score - a.score || (a.distKm ?? 999) - (b.distKm ?? 999));
     const topHits = scoredHits.slice(0, 4);
-    allHits.push(...topHits.map((h) => ({ candidateRank: cand.rank, ...h })));
-
     const best = topHits[0];
-    if (best && best.score >= 5.5) {
-      enriched.push({
-        ...applyGroundingSnap(cand, best),
-        groundingHits: topHits
-      });
-    } else {
-      enriched.push({
-        ...cand,
-        groundingHits: topHits
-      });
-    }
-  }
 
-  // Append any remaining candidates untouched
+    if (best && best.score >= 5.5) {
+      return {
+        candidate: {
+          ...applyGroundingSnap(cand, best),
+          groundingScore: best.score,
+          groundingHits: topHits
+        },
+        topHits: topHits.map((h) => ({ candidateRank: cand.rank, ...h }))
+      };
+    }
+
+    return {
+      candidate: {
+        ...cand,
+        groundingScore: best?.score ?? 0,
+        groundingHits: topHits
+      },
+      topHits: topHits.map((h) => ({ candidateRank: cand.rank, ...h }))
+    };
+  }));
+
+  const enriched = groundedResults.map((r) => r.candidate);
+  const allHits = groundedResults.flatMap((r) => r.topHits);
+
   for (let i = 3; i < candidates.length; i++) {
     enriched.push(candidates[i]);
   }

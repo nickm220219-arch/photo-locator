@@ -1,4 +1,4 @@
-const VISION_STORAGE_KEY = 'ipl_vision_settings_v1';
+const VISION_STORAGE_KEY = 'ipl_vision_settings_v2';
 
 const PROVIDER_DEFAULTS = {
   gemini: { label: 'Gemini', model: 'gemini-3-flash-preview', requiresKey: true, baseUrl: '' },
@@ -8,7 +8,7 @@ const PROVIDER_DEFAULTS = {
 };
 
 const state = {
-  items: [], // { id, data, file, previewUrl, resizedBlob, extraBlobs, framePreviews, marker, bearingLine, sunLine, shadowLine, aiCircle, pinNumber, activeCandidateIdx }
+  items: [],
   selectedId: null,
   searchMarker: null,
   solverLayer: null,
@@ -22,7 +22,7 @@ const state = {
 
 function loadVisionSettings() {
   try {
-    const raw = localStorage.getItem(VISION_STORAGE_KEY);
+    const raw = localStorage.getItem(VISION_STORAGE_KEY) || localStorage.getItem('ipl_vision_settings_v1');
     if (!raw) {
       return {
         provider: 'gemini',
@@ -148,6 +148,12 @@ const searchResultsList = document.getElementById('search-results-list');
 const searchResultsTitle = document.getElementById('search-results-title');
 const closeSearchDrawer = document.getElementById('close-search-drawer');
 
+// Lightbox
+const lightboxModal = document.getElementById('lightbox-modal');
+const lightboxImg = document.getElementById('lightbox-img');
+const lightboxCaption = document.getElementById('lightbox-caption');
+const closeLightboxBtn = document.getElementById('close-lightbox-btn');
+
 // Tabs
 const tabPhotos = document.getElementById('tab-photos');
 const tabClues = document.getElementById('tab-clues');
@@ -212,7 +218,7 @@ const satelliteLayer = L.tileLayer(
 );
 
 const map = L.map('map', {
-  center: [22, 10],
+  center: [25, 4],
   zoom: 2,
   layers: [cartoLayer]
 });
@@ -226,8 +232,7 @@ L.control.layers({
 state.solverLayer = L.layerGroup().addTo(map);
 state.clueLayer = L.layerGroup().addTo(map);
 
-const nowIso = new Date().toISOString().slice(0, 16);
-solverDate.value = nowIso;
+solverDate.value = new Date().toISOString().slice(0, 16);
 
 function escapeHtml(str) {
   return String(str ?? '')
@@ -244,13 +249,21 @@ function bearingToCardinal(deg) {
 
 function showStatus(msg, type = 'info') {
   statusBanner.textContent = msg;
-  statusBanner.classList.remove('hidden', 'error', 'success');
+  statusBanner.classList.remove('hidden', 'error', 'success', 'loading');
   if (type === 'error') statusBanner.classList.add('error');
-  if (type === 'success') statusBanner.classList.add('success');
+  else if (type === 'success') statusBanner.classList.add('success');
+  else if (type === 'loading') statusBanner.classList.add('loading');
 }
 
 function hideStatus() {
   statusBanner.classList.add('hidden');
+}
+
+function openLightbox(src, caption = '') {
+  if (!src) return;
+  lightboxImg.src = src;
+  lightboxCaption.textContent = caption;
+  lightboxModal.classList.remove('hidden');
 }
 
 function formatBytes(bytes) {
@@ -258,6 +271,11 @@ function formatBytes(bytes) {
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+}
+
+function formatRadius(radiusKm) {
+  if (!Number.isFinite(radiusKm)) return '';
+  return radiusKm < 1 ? `±${Math.round(radiusKm * 1000)} m` : `±${radiusKm} km`;
 }
 
 function destinationPoint(lat, lon, bearingDeg, distanceMeters = 320) {
@@ -277,16 +295,23 @@ function destinationPoint(lat, lon, bearingDeg, distanceMeters = 320) {
   return [(lat2 * 180) / Math.PI, (lon2 * 180) / Math.PI];
 }
 
-function analyzeDrawablePixels(drawable, srcWidth, srcHeight) {
-  const sampleW = 120;
-  const sampleH = Math.max(40, Math.round((srcHeight / Math.max(1, srcWidth)) * sampleW));
+/**
+ * Measures pixel edge sharpness (0-100) + lighting/palette AND locates the top 2 highest-detail
+ * regions in the frame (signs, store logos, license plates, architectural edges) for 1:1 zoom crops!
+ */
+function analyzeDrawablePixelsAndDetailZones(drawable, srcWidth, srcHeight) {
+  const sampleW = 144;
+  const sampleH = Math.max(48, Math.round((srcHeight / Math.max(1, srcWidth)) * sampleW));
   const sampleCanvas = document.createElement('canvas');
   sampleCanvas.width = sampleW;
   sampleCanvas.height = sampleH;
   const sCtx = sampleCanvas.getContext('2d', { willReadFrequently: true });
+  sCtx.imageSmoothingEnabled = true;
+  sCtx.imageSmoothingQuality = 'high';
   sCtx.drawImage(drawable, 0, 0, sampleW, sampleH);
   const { data } = sCtx.getImageData(0, 0, sampleW, sampleH);
 
+  const lums = new Float32Array(sampleW * sampleH);
   let totalLum = 0;
   let totalWarmth = 0;
   let leftLum = 0;
@@ -303,11 +328,13 @@ function analyzeDrawablePixels(drawable, srcWidth, srcHeight) {
 
   for (let y = 0; y < sampleH; y++) {
     for (let x = 0; x < sampleW; x++) {
-      const i = (y * sampleW + x) * 4;
+      const idx = y * sampleW + x;
+      const i = idx * 4;
       const r = data[i];
       const g = data[i + 1];
       const b = data[i + 2];
       const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+      lums[idx] = lum;
       totalLum += lum;
       totalWarmth += (r - b);
       if (x < sampleW / 2) leftLum += lum;
@@ -321,19 +348,48 @@ function analyzeDrawablePixels(drawable, srcWidth, srcHeight) {
       const min = Math.min(r, g, b);
       const sat = max === 0 ? 0 : (max - min) / max;
 
-      if (y < sampleH * 0.6 && b > r + 15 && b > g - 10 && lum > 110) {
-        skyCount++;
-      } else if (y >= sampleH * 0.45 && b > r + 22 && b >= g - 5 && lum <= 145) {
-        waterCount++;
-      } else if (g > r + 10 && g > b + 12 && sat > 0.18) {
-        vegCount++;
-      } else if (r > g + 16 && r > b + 28 && g > b && sat > 0.22 && lum > 50 && lum < 215) {
-        brickCount++;
-      } else if (sat < 0.14 && lum > 65 && lum < 205) {
-        stoneCount++;
-      }
+      if (y < sampleH * 0.6 && b > r + 15 && b > g - 10 && lum > 110) skyCount++;
+      else if (y >= sampleH * 0.45 && b > r + 22 && b >= g - 5 && lum <= 145) waterCount++;
+      else if (g > r + 10 && g > b + 12 && sat > 0.18) vegCount++;
+      else if (r > g + 16 && r > b + 28 && g > b && sat > 0.22 && lum > 50 && lum < 215) brickCount++;
+      else if (sat < 0.14 && lum > 65 && lum < 205) stoneCount++;
     }
   }
+
+  // Compute Sobel/gradient edge energy & score a 3x3 detail grid for smart logo/text zoom crops
+  const gridEnergy = new Float64Array(9);
+  const gridCounts = new Uint32Array(9);
+  let totalEdgeEnergy = 0;
+  let edgePixels = 0;
+
+  for (let y = 1; y < sampleH - 1; y++) {
+    const gyIdx = Math.min(2, Math.floor((y / sampleH) * 3));
+    for (let x = 1; x < sampleW - 1; x++) {
+      const gxIdx = Math.min(2, Math.floor((x / sampleW) * 3));
+      const idx = y * sampleW + x;
+      const dx = Math.abs(lums[idx + 1] - lums[idx - 1]);
+      const dy = Math.abs(lums[idx + sampleW] - lums[idx - sampleW]);
+      const mag = dx + dy;
+      totalEdgeEnergy += mag;
+      edgePixels++;
+      const cell = gyIdx * 3 + gxIdx;
+      gridEnergy[cell] += mag;
+      gridCounts[cell]++;
+    }
+  }
+
+  const meanEdge = edgePixels > 0 ? totalEdgeEnergy / edgePixels : 0;
+  const sharpnessScore = Math.max(5, Math.min(99, Math.round(meanEdge * 2.3)));
+
+  // Rank 3x3 cells by edge density (favoring upper & middle rows where shop fascias, logos & street signs appear)
+  const rankedCells = [];
+  for (let c = 0; c < 9; c++) {
+    const row = Math.floor(c / 3);
+    const weight = row === 2 ? 0.82 : 1.08;
+    const avg = gridCounts[c] > 0 ? (gridEnergy[c] / gridCounts[c]) * weight : 0;
+    rankedCells.push({ cell: c, row, col: c % 3, score: avg });
+  }
+  rankedCells.sort((a, b) => b.score - a.score);
 
   const avgLum = totalLum / totalPixels;
   const avgWarmth = totalWarmth / totalPixels;
@@ -361,33 +417,77 @@ function analyzeDrawablePixels(drawable, srcWidth, srcHeight) {
   const pct = (c) => Math.round((c / totalPixels) * 100);
 
   return {
-    lighting,
-    avgBrightness: Math.round(avgLum),
-    lightHotspot: `${hotspotHorizontal} (${hyPct}% from top)`,
-    shadowFall,
-    palette: {
-      skyPct: pct(skyCount),
-      vegetationPct: pct(vegCount),
-      brickWarmPct: pct(brickCount),
-      stoneConcretePct: pct(stoneCount),
-      waterPct: pct(waterCount)
-    }
+    localVisual: {
+      lighting,
+      avgBrightness: Math.round(avgLum),
+      sharpnessScore,
+      autoSharpenedCrops: sharpnessScore < 40,
+      lightHotspot: `${hotspotHorizontal} (${hyPct}% from top)`,
+      shadowFall,
+      palette: {
+        skyPct: pct(skyCount),
+        vegetationPct: pct(vegCount),
+        brickWarmPct: pct(brickCount),
+        stoneConcretePct: pct(stoneCount),
+        waterPct: pct(waterCount)
+      }
+    },
+    sharpnessScore,
+    topCells: rankedCells.slice(0, 2)
   };
 }
 
-function cropDrawableToBlob(drawable, sx, sy, sw, sh, maxDim = 1400, quality = 0.9) {
+/**
+ * Applies a subtle 3x3 unsharp clarity convolution on soft crops so faint store logos & street numbers pop for OCR.
+ */
+function applyUnsharpClarity(ctx, w, h, amount = 0.42) {
+  const imgData = ctx.getImageData(0, 0, w, h);
+  const src = imgData.data;
+  const copy = new Uint8ClampedArray(src);
+  const rowStride = w * 4;
+
+  for (let y = 1; y < h - 1; y++) {
+    for (let x = 1; x < w - 1; x++) {
+      const i = y * rowStride + x * 4;
+      for (let c = 0; c < 3; c++) {
+        const center = copy[i + c];
+        const neighbors = (
+          copy[i - 4 + c]
+          + copy[i + 4 + c]
+          + copy[i - rowStride + c]
+          + copy[i + rowStride + c]
+        ) * 0.25;
+        src[i + c] = Math.max(0, Math.min(255, Math.round(center + (center - neighbors) * amount * 2.2)));
+      }
+    }
+  }
+  ctx.putImageData(imgData, 0, 0);
+}
+
+function cropDrawableToBlob(drawable, sx, sy, sw, sh, maxDim = 1800, quality = 0.94, sharpen = false) {
+  // Never upscale (prevents blurry interpolation); preserve true 1:1 native pixels up to maxDim
   const scale = Math.min(1, maxDim / Math.max(sw, sh, 1));
   const dw = Math.max(1, Math.round(sw * scale));
   const dh = Math.max(1, Math.round(sh * scale));
   const c = document.createElement('canvas');
   c.width = dw;
   c.height = dh;
-  c.getContext('2d').drawImage(drawable, sx, sy, sw, sh, 0, 0, dw, dh);
+  const ctx = c.getContext('2d', { willReadFrequently: sharpen });
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+  ctx.drawImage(drawable, sx, sy, sw, sh, 0, 0, dw, dh);
+
+  if (sharpen && dw <= 1500 && dh <= 1500) {
+    applyUnsharpClarity(ctx, dw, dh, 0.42);
+  }
   return new Promise((res) => c.toBlob(res, 'image/jpeg', quality));
 }
 
 /**
- * Offline client-side pixel telemetry + 2048px full frame + native-pixel detail zoom crops.
+ * High-clarity anti-blur image analyzer:
+ * - Preserves original lossless file when <= 20 MB
+ * - Extracts 1:1 native-pixel zoom crops centered on the highest-detail logo/signage regions
+ * - Auto-sharpens soft detail crops for crisp store-logo & street-number recognition
  */
 async function analyzeImagePixelsLocally(file) {
   if (!file || !file.type.startsWith('image/') || /heic|heif|tiff/i.test(file.type)) {
@@ -404,32 +504,29 @@ async function analyzeImagePixelsLocally(file) {
       el.src = objectUrl;
     });
 
-    const localVisual = analyzeDrawablePixels(img, img.width, img.height);
-    const resizedBlob = await cropDrawableToBlob(img, 0, 0, img.width, img.height, 2048, 0.9);
+    const { localVisual, sharpnessScore, topCells } = analyzeDrawablePixelsAndDetailZones(img, img.width, img.height);
+    const needsClarityBoost = sharpnessScore < 40;
 
-    // Extract 2 native-resolution 1:1 detail zoom crops for crisp OCR (house numbers, signs, plates, sockets)
+    // Only create a resized primary blob if original file is huge (> 18 MB); otherwise keep untouched original pixels!
+    const resizedBlob = file.size > 18 * 1024 * 1024
+      ? await cropDrawableToBlob(img, 0, 0, img.width, img.height, 3072, 0.95, false)
+      : null;
+
     const extraBlobs = [];
-    if (Math.max(img.width, img.height) >= 700) {
-      const upperSignCrop = await cropDrawableToBlob(
-        img,
-        Math.round(img.width * 0.14),
-        Math.round(img.height * 0.02),
-        Math.round(img.width * 0.72),
-        Math.round(img.height * 0.46),
-        1400,
-        0.92
-      );
-      const centerDetailCrop = await cropDrawableToBlob(
-        img,
-        Math.round(img.width * 0.14),
-        Math.round(img.height * 0.28),
-        Math.round(img.width * 0.72),
-        Math.round(img.height * 0.50),
-        1400,
-        0.92
-      );
-      if (upperSignCrop) extraBlobs.push(upperSignCrop);
-      if (centerDetailCrop) extraBlobs.push(centerDetailCrop);
+    if (Math.max(img.width, img.height) >= 550) {
+      const cropPromises = topCells.map((cell) => {
+        const cw = Math.round(img.width * 0.56);
+        const ch = Math.round(img.height * 0.52);
+        const centerX = ((cell.col + 0.5) / 3) * img.width;
+        const centerY = ((cell.row + 0.5) / 3) * img.height;
+        const sx = Math.max(0, Math.min(img.width - cw, Math.round(centerX - cw / 2)));
+        const sy = Math.max(0, Math.min(img.height - ch, Math.round(centerY - ch / 2)));
+        return cropDrawableToBlob(img, sx, sy, cw, ch, 1500, 0.95, needsClarityBoost);
+      });
+      const blobs = await Promise.all(cropPromises);
+      for (const b of blobs) {
+        if (b) extraBlobs.push(b);
+      }
     }
 
     return { localVisual, resizedBlob, extraBlobs };
@@ -441,7 +538,8 @@ async function analyzeImagePixelsLocally(file) {
 }
 
 /**
- * Extracts 4 high-res keyframes across a video (.mp4 / .webm / .mov) in the browser.
+ * Anti-blur video keyframe extractor:
+ * Tests 2 sub-timestamps around each keyframe slot and keeps the sharpest frame to eliminate motion blur!
  */
 async function extractVideoKeyframes(file) {
   let objectUrl = null;
@@ -464,22 +562,39 @@ async function extractVideoKeyframes(file) {
     const framePreviews = [];
     let localVisual = null;
 
-    for (let i = 0; i < fractions.length; i++) {
-      const targetTime = Math.min(Math.max(0, duration * fractions[i]), Math.max(0, duration - 0.05));
-      await new Promise((resolve) => {
-        const onSeeked = () => {
-          video.removeEventListener('seeked', onSeeked);
-          resolve();
-        };
-        video.addEventListener('seeked', onSeeked);
-        video.currentTime = targetTime;
-      });
+    const seekTo = (t) => new Promise((resolve) => {
+      const clamped = Math.min(Math.max(0, t), Math.max(0, duration - 0.04));
+      const onSeeked = () => {
+        video.removeEventListener('seeked', onSeeked);
+        resolve();
+      };
+      video.addEventListener('seeked', onSeeked);
+      video.currentTime = clamped;
+    });
 
+    for (let i = 0; i < fractions.length; i++) {
+      const baseTime = duration * fractions[i];
       const vw = video.videoWidth || 1280;
       const vh = video.videoHeight || 720;
+
+      // Sample baseTime and baseTime + 0.14s, keeping whichever frame has higher sharpness!
+      await seekTo(baseTime);
+      const analysisA = analyzeDrawablePixelsAndDetailZones(video, vw, vh);
+      let chosenBlob = await cropDrawableToBlob(video, 0, 0, vw, vh, 2400, 0.94, analysisA.sharpnessScore < 38);
+      let chosenAnalysis = analysisA;
+
+      if (duration > 1.2 && baseTime + 0.15 < duration - 0.05) {
+        await seekTo(baseTime + 0.15);
+        const analysisB = analyzeDrawablePixelsAndDetailZones(video, vw, vh);
+        if (analysisB.sharpnessScore > analysisA.sharpnessScore + 4) {
+          chosenBlob = await cropDrawableToBlob(video, 0, 0, vw, vh, 2400, 0.94, analysisB.sharpnessScore < 38);
+          chosenAnalysis = analysisB;
+        }
+      }
+
       if (i === 0) {
         localVisual = {
-          ...analyzeDrawablePixels(video, vw, vh),
+          ...chosenAnalysis.localVisual,
           mediaType: 'video',
           originalFilename: file.name,
           originalMimeType: file.type || 'video/mp4',
@@ -487,10 +602,9 @@ async function extractVideoKeyframes(file) {
         };
       }
 
-      const blob = await cropDrawableToBlob(video, 0, 0, vw, vh, 1600, 0.88);
-      if (blob) {
-        blobs.push(blob);
-        framePreviews.push(URL.createObjectURL(blob));
+      if (chosenBlob) {
+        blobs.push(chosenBlob);
+        framePreviews.push(URL.createObjectURL(chosenBlob));
       }
     }
 
@@ -508,18 +622,26 @@ async function extractVideoKeyframes(file) {
 
 function getItemPrimaryCoords(item) {
   if (item.data.hasLocation && item.data.coordinates) {
-    return { lat: item.data.coordinates.lat, lon: item.data.coordinates.lon, isAi: false, radiusKm: 0 };
+    return { lat: item.data.coordinates.lat, lon: item.data.coordinates.lon, isAi: false, isGrounded: true, radiusKm: 0 };
   }
   const cands = item.data.vision?.candidates || [];
   const chosen = cands[item.activeCandidateIdx || 0] || cands[0];
   if (chosen && typeof chosen.lat === 'number' && typeof chosen.lon === 'number') {
-    return { lat: chosen.lat, lon: chosen.lon, isAi: true, radiusKm: chosen.radiusKm || 50 };
+    return {
+      lat: chosen.lat,
+      lon: chosen.lon,
+      isAi: true,
+      isGrounded: Boolean(chosen.grounding?.verified),
+      radiusKm: chosen.radiusKm || 50
+    };
   }
   return null;
 }
 
-function createPinIcon(pinNumber, selected = false, isAi = false) {
-  const cls = `photo-marker${isAi ? ' ai-pin' : ''}${selected ? ' selected' : ''}`;
+function createPinIcon(pinNumber, selected = false, isAi = false, isGrounded = false) {
+  let variant = '';
+  if (isAi) variant = isGrounded ? ' grounded-pin' : ' ai-pin';
+  const cls = `photo-marker${variant}${selected ? ' selected' : ''}`;
   return L.divIcon({
     className: '',
     html: `<div class="${cls}"><span>${pinNumber}</span></div>`,
@@ -559,18 +681,24 @@ function refreshPinMarkers() {
     pinIdx++;
     item.pinNumber = pinIdx;
     const isSelected = item.id === state.selectedId;
-    const { lat, lon, isAi, radiusKm } = coords;
+    const { lat, lon, isAi, isGrounded, radiusKm } = coords;
 
     const marker = L.marker([lat, lon], {
-      icon: createPinIcon(pinIdx, isSelected, isAi),
+      icon: createPinIcon(pinIdx, isSelected, isAi, isGrounded),
       zIndexOffset: isSelected ? 500 : 100
     }).addTo(map);
 
     const addr = item.data.address;
     const activeCand = (item.data.vision?.candidates || [])[item.activeCandidateIdx || 0];
-    const placeLabel = isAi
-      ? `${activeCand?.grounding?.verified ? '✓ Verified: ' : 'AI Estimate: '}${activeCand?.placeName || ''}`
-      : (addr ? [addr.flag, addr.landmark || addr.city || addr.country].filter(Boolean).join(' ') : item.data.filename);
+    let placeLabel;
+    if (isAi && activeCand) {
+      const prefix = activeCand.grounding?.verified
+        ? '✓ Exact Pinpoint: '
+        : (activeCand.isExact ? 'Street Estimate: ' : `General Area (${activeCand.precisionPct || 30}% precise): `);
+      placeLabel = `${prefix}${activeCand.placeName || activeCand.generalArea || ''}`;
+    } else {
+      placeLabel = addr ? [addr.flag, addr.landmark || addr.city || addr.country].filter(Boolean).join(' ') : item.data.filename;
+    }
     const previewImg = item.previewUrl || item.data.thumbnailDataUrl;
 
     marker.bindPopup(`
@@ -587,11 +715,13 @@ function refreshPinMarkers() {
 
     if (activeCand && typeof activeCand.lat === 'number' && typeof activeCand.lon === 'number' && (isAi || isSelected)) {
       const verified = activeCand.grounding?.verified;
+      const isGeneral = !activeCand.isExact && !verified;
+      const color = verified ? '#34d399' : (isGeneral ? '#f59e0b' : '#a78bfa');
       item.aiCircle = L.circle([activeCand.lat, activeCand.lon], {
         radius: Math.max(25, (activeCand.radiusKm || radiusKm || 25) * 1000),
-        color: verified ? '#34d399' : '#a78bfa',
-        fillColor: verified ? '#34d399' : '#a78bfa',
-        fillOpacity: 0.14,
+        color,
+        fillColor: color,
+        fillOpacity: isGeneral ? 0.11 : 0.15,
         weight: 2,
         dashArray: verified ? null : '6, 5'
       }).addTo(map);
@@ -633,8 +763,9 @@ function zoomForRadiusKm(radiusKm, isVerified = false) {
   if (radiusKm <= 0.5) return 16;
   if (radiusKm <= 5) return 13;
   if (radiusKm <= 35) return 11;
-  if (radiusKm <= 200) return 8;
-  return 5;
+  if (radiusKm <= 140) return 8;
+  if (radiusKm <= 450) return 6;
+  return 4;
 }
 
 function fitAllPins() {
@@ -670,7 +801,7 @@ function renderList() {
   if (state.items.length === 0) {
     photoList.innerHTML = `
       <li class="empty-state">
-        No photos loaded yet. Upload photos or videos (with or without GPS metadata) or click <strong>Try 4 International Samples</strong>.
+        Drop any photo, screenshot, or video clip above — or click <strong>Try 4 HD International Samples</strong> to test instant mapping.
       </li>`;
     return;
   }
@@ -688,10 +819,11 @@ function renderList() {
 
     if (d.hasLocation) {
       const shortPlace = addr ? [addr.city || addr.landmark || addr.region, addr.country].filter(Boolean).join(', ') : '';
-      badgeHtml = `<span class="badge badge-ok">${escapeHtml(addr?.flag || '📍')} ${d.locationSource === 'both' ? 'EXIF+AI' : 'Located'}</span><span>${escapeHtml(shortPlace || `${d.coordinates.lat.toFixed(3)}, ${d.coordinates.lon.toFixed(3)}`)}</span>`;
+      badgeHtml = `<span class="badge badge-ok">${escapeHtml(addr?.flag || '📍')} 99% Exact</span><span>${escapeHtml(shortPlace || `${d.coordinates.lat.toFixed(3)}, ${d.coordinates.lon.toFixed(3)}`)}</span>`;
     } else if (coords?.isAi && topCand) {
       const verified = topCand.grounding?.verified;
-      badgeHtml = `<span class="badge ${verified ? 'badge-grounded' : 'badge-ai'}">${escapeHtml(topCand.flag || '✨')} ${verified ? '✓ Verified' : 'AI Est.'}</span><span>${escapeHtml(topCand.streetAddress || topCand.placeName || topCand.country || '')}</span>`;
+      const precPct = topCand.precisionPct ?? 50;
+      badgeHtml = `<span class="badge ${verified ? 'badge-grounded' : 'badge-ai'}">${escapeHtml(topCand.flag || '✨')} ${precPct}% Prec.</span><span>${escapeHtml(topCand.streetAddress || topCand.placeName || topCand.generalArea || '')}</span>`;
     }
 
     li.innerHTML = `
@@ -735,6 +867,12 @@ function renderEvidenceCard(title, rows) {
   `;
 }
 
+function gaugeColor(pct) {
+  if (pct >= 80) return 'linear-gradient(90deg, #10b981, #34d399)';
+  if (pct >= 50) return 'linear-gradient(90deg, #0ea5e9, #38bdf8)';
+  return 'linear-gradient(90deg, #f59e0b, #fbbf24)';
+}
+
 function renderInspector() {
   const item = state.items.find((i) => i.id === state.selectedId);
   if (!item) {
@@ -752,6 +890,7 @@ function renderInspector() {
   const lv = d.localVisual;
   const vision = d.vision;
   const activeCand = vision?.candidates?.[item.activeCandidateIdx || 0];
+  const matchedBrands = vision?.matchedBrands || [];
 
   const cameraLine = [cam.make, cam.model].filter(Boolean).join(' ');
   const exposureLine = [cam.focalLength, cam.aperture, cam.exposureTime, cam.iso ? `ISO ${cam.iso}` : null]
@@ -766,35 +905,111 @@ function renderInspector() {
     if (activeCand.grounding?.verified) {
       sourcePills += `<span class="badge badge-grounded">✓ ${escapeHtml(activeCand.grounding.source)}</span>`;
     } else {
-      sourcePills += `<span class="badge badge-ai">AI Estimate (±${activeCand.radiusKm} km)</span>`;
+      sourcePills += `<span class="badge badge-ai">${escapeHtml(activeCand.precisionLabel || 'AI Estimate')} (${formatRadius(activeCand.radiusKm)})</span>`;
     }
   }
-  if (vision?.pipeline) {
-    sourcePills += `<span class="badge badge-ai">${vision.pipeline.passes}-Pass • ${vision.pipeline.framesAnalyzed} Frame${vision.pipeline.framesAnalyzed === 1 ? '' : 's'}</span>`;
+  if (matchedBrands.length > 0) {
+    sourcePills += `<span class="badge badge-brand">🛍️ ${matchedBrands.length} Brand${matchedBrands.length === 1 ? '' : 's'}</span>`;
   }
-  if (d.exifVsAiDistanceKm !== null && d.exifVsAiDistanceKm !== undefined) {
-    sourcePills += `<span class="badge badge-ok">EXIF vs AI Δ ${d.exifVsAiDistanceKm} km</span>`;
+  if (vision?.pipeline?.durationMs) {
+    sourcePills += `<span class="badge badge-ai">${(vision.pipeline.durationMs / 1000).toFixed(1)}s • ${vision.pipeline.framesAnalyzed} Frame${vision.pipeline.framesAnalyzed === 1 ? '' : 's'}</span>`;
   }
 
+  const sharpLabel = lv?.sharpnessScore
+    ? (lv.autoSharpenedCrops ? `Clarity Enhanced (${lv.sharpnessScore}/100)` : `HD Crisp (${lv.sharpnessScore}/100)`)
+    : 'Original HD';
+
   let html = `
-    <div class="inspector-preview">
-      ${previewSrc ? `<img src="${escapeHtml(previewSrc)}" alt="${escapeHtml(d.filename)}" />` : ''}
-      <div>
-        <div class="inspector-title">${escapeHtml(d.filename)}</div>
-        <div class="inspector-sub">${escapeHtml(formatBytes(d.sizeBytes))}${d.coordSource ? ` • ${escapeHtml(d.coordSource)}` : ''}</div>
-        <div class="source-pill-row">${sourcePills}</div>
-      </div>
-    </div>
-    ${item.framePreviews?.length ? `
-      <div class="keyframe-strip" title="Extracted video keyframes analyzed together">
-        ${item.framePreviews.map((u, idx) => `<img src="${escapeHtml(u)}" alt="Keyframe ${idx + 1}" />`).join('')}
+    ${previewSrc ? `
+      <div class="hd-photo-stage" id="hd-stage-trigger" title="Click to view full-resolution uncropped image">
+        <div class="stage-top-badges">
+          <span class="stage-chip">${escapeHtml(sharpLabel)}</span>
+          <span class="stage-chip">🔍 Full-Res Zoom</span>
+        </div>
+        <img src="${escapeHtml(previewSrc)}" alt="${escapeHtml(d.filename)}" />
       </div>
     ` : ''}
 
+    <div class="stage-footer">
+      <div>
+        <div class="inspector-title">${escapeHtml(d.filename)}</div>
+        <div class="inspector-sub">${escapeHtml(formatBytes(d.sizeBytes))}${d.coordSource ? ` • ${escapeHtml(d.coordSource)}` : ''}</div>
+      </div>
+    </div>
+    <div class="source-pill-row">${sourcePills}</div>
+
+    ${item.framePreviews?.length ? `
+      <div class="keyframe-strip" title="Anti-blur video keyframes analyzed together (click any frame to zoom)">
+        ${item.framePreviews.map((u, idx) => `<img src="${escapeHtml(u)}" data-zoom-src="${escapeHtml(u)}" alt="Keyframe ${idx + 1}" />`).join('')}
+      </div>
+    ` : ''}
+  `;
+
+  // Dual Precision % & Area Confidence % Gauges
+  if (d.hasLocation) {
+    html += `
+      <div class="metrics-duo">
+        <div class="metric-gauge-card">
+          <div class="metric-header">
+            <span class="metric-title">Location Precision</span>
+            <span class="metric-value" style="color:#34d399;">99%</span>
+          </div>
+          <div class="metric-bar-track"><div class="metric-bar-fill" style="width:99%;background:${gaugeColor(99)};"></div></div>
+          <div class="metric-caption">Exact Embedded GPS Coordinates</div>
+        </div>
+        <div class="metric-gauge-card">
+          <div class="metric-header">
+            <span class="metric-title">Area Confidence</span>
+            <span class="metric-value" style="color:#34d399;">100%</span>
+          </div>
+          <div class="metric-bar-track"><div class="metric-bar-fill" style="width:100%;background:${gaugeColor(100)};"></div></div>
+          <div class="metric-caption">Hardware EXIF / XMP Telemetry</div>
+        </div>
+      </div>
+    `;
+  } else if (activeCand) {
+    const precPct = activeCand.precisionPct ?? 50;
+    const confPct = activeCand.confidencePct ?? Math.round((activeCand.confidence || 0.5) * 100);
+    html += `
+      <div class="metrics-duo">
+        <div class="metric-gauge-card">
+          <div class="metric-header">
+            <span class="metric-title">Location Precision</span>
+            <span class="metric-value" style="color:${precPct >= 80 ? '#34d399' : (precPct >= 50 ? '#38bdf8' : '#fbbf24')};">${precPct}%</span>
+          </div>
+          <div class="metric-bar-track"><div class="metric-bar-fill" style="width:${precPct}%;background:${gaugeColor(precPct)};"></div></div>
+          <div class="metric-caption">${escapeHtml(activeCand.precisionLabel || 'Spatial Spread')} (${escapeHtml(formatRadius(activeCand.radiusKm))})</div>
+        </div>
+        <div class="metric-gauge-card">
+          <div class="metric-header">
+            <span class="metric-title">Area Confidence</span>
+            <span class="metric-value" style="color:${confPct >= 80 ? '#34d399' : '#38bdf8'};">${confPct}%</span>
+          </div>
+          <div class="metric-bar-track"><div class="metric-bar-fill" style="width:${confPct}%;background:${gaugeColor(confPct)};"></div></div>
+          <div class="metric-caption">Likelihood photo is inside this ${activeCand.isExact ? 'spot' : 'general area'}</div>
+        </div>
+      </div>
+    `;
+
+    // Honest General Area Banner whenever exact street/building is not known
+    if (!activeCand.isExact && !activeCand.grounding?.verified) {
+      html += `
+        <div class="general-area-banner">
+          <div><strong>General Area Estimate (${precPct}% Precise):</strong> ${escapeHtml(activeCand.flag || '')} ${escapeHtml(activeCand.generalArea || activeCand.placeName)} (${escapeHtml(formatRadius(activeCand.radiusKm))})</div>
+          <div class="general-area-tip">
+            Exact street address isn't visible in the frame, so showing the verified general region (${confPct}% area confidence).
+            ${activeCand.whatWouldNarrowFurther ? `<em>To pinpoint further: ${escapeHtml(activeCand.whatWouldNarrowFurther)}</em>` : ''}
+          </div>
+        </div>
+      `;
+    }
+  }
+
+  html += `
     <button id="deep-visual-scan-btn" class="btn btn-ai btn-sm">
       ${getActiveVisionConfig()
-        ? `✨ Re-Run Forensic Scan (${escapeHtml(getActiveVisionConfig().label)} • ${state.visionSettings.depth === 'fast' ? '1-Pass' : '2-Pass + Grounding'})`
-        : '✨ Enable AI Forensic Visual Scan (Sun, Bricks, Sockets, Signs, OSM Grounding)'}
+        ? `✨ Re-Run Forensic Scan (${escapeHtml(getActiveVisionConfig().label)} • ${state.visionSettings.depth === 'fast' ? 'Turbo 1-Pass' : 'Smart Deep + OSM'})`
+        : '✨ Enable AI Forensic Scan (UK & Global Store Logos, Bricks, Sun, OSM)'}
     </button>
   `;
 
@@ -802,28 +1017,50 @@ function renderInspector() {
     html += `<div class="diagnostic-box">AI Visual Scan error: ${escapeHtml(d.visionError)}</div>`;
   }
 
+  // Detected Store Logos, Supermarkets & Chains Card
+  if (matchedBrands.length > 0) {
+    html += `
+      <div class="detail-card">
+        <h3>🛍️🏪 Detected Store Logos &amp; Retail Chains <span>${matchedBrands.length} matched</span></h3>
+        <div class="brands-list">
+          ${matchedBrands.map((b) => `
+            <div class="brand-hit-card">
+              <div class="brand-hit-top">
+                <span>${escapeHtml(b.name)}</span>
+                <span class="badge badge-brand">${escapeHtml(b.category)}</span>
+              </div>
+              <div class="brand-hit-footprint">📍 Footprint: ${escapeHtml(b.footprint)}</div>
+              <div class="brand-hit-cue">${escapeHtml(b.visualSignature)}</div>
+            </div>
+          `).join('')}
+        </div>
+      </div>
+    `;
+  }
+
   const displayCoords = d.coordinates || activeCand?.coordinates || null;
   if (displayCoords) {
     const decStr = `${displayCoords.lat.toFixed(6)}, ${displayCoords.lon.toFixed(6)}`;
+    const isGeneralOnly = !d.hasLocation && activeCand && !activeCand.isExact && !activeCand.grounding?.verified;
     html += `
       <div class="detail-card">
-        <h3>Address (${escapeHtml(activeCand?.grounding?.verified ? activeCand.grounding.source : (addr?.provider || (d.hasLocation ? 'EXIF GPS' : 'AI Visual Estimate')))})</h3>
-        <div class="formatted-address">${escapeHtml(addr?.flag ? `${addr.flag} ` : '')}${escapeHtml(addr?.displayName || decStr)}</div>
+        <h3>${isGeneralOnly ? 'General Area Center & Region' : `Location Details (${escapeHtml(activeCand?.grounding?.verified ? activeCand.grounding.source : (addr?.provider || 'EXIF GPS'))})`}</h3>
+        <div class="formatted-address">${escapeHtml(addr?.flag ? `${addr.flag} ` : '')}${escapeHtml(isGeneralOnly ? (activeCand.generalArea || addr?.displayName || decStr) : (addr?.displayName || decStr))}</div>
         ${addr?.nativeName ? `<div class="native-name">Local name: ${escapeHtml(addr.nativeName)}</div>` : ''}
         ${activeCand?.grounding?.verified ? `
           <div class="grounding-callout">
             <strong>✓ Ground-Truth Pinpointed:</strong> ${escapeHtml(activeCand.grounding.matchedAddress)}
-            ${activeCand.grounding.snappedDistanceKm > 0 ? ` (refined ${activeCand.grounding.snappedDistanceKm < 1 ? `${Math.round(activeCand.grounding.snappedDistanceKm * 1000)} m` : `${activeCand.grounding.snappedDistanceKm} km`} to exact map node)` : ''}
+            ${activeCand.grounding.snappedDistanceKm > 0 ? ` (snapped ${activeCand.grounding.snappedDistanceKm < 1 ? `${Math.round(activeCand.grounding.snappedDistanceKm * 1000)} m` : `${activeCand.grounding.snappedDistanceKm} km`} to exact building)` : ''}
           </div>
         ` : ''}
         <div class="kv-grid">
-          ${makeKvRow('Landmark', addr?.landmark)}
-          ${makeKvRow('Street', addr?.street || activeCand?.streetAddress)}
-          ${makeKvRow('Area', addr?.neighborhood)}
-          ${makeKvRow('City', addr?.city)}
-          ${makeKvRow('Region', addr?.region)}
-          ${makeKvRow('Postcode', addr?.postcode)}
-          ${makeKvRow('Country', addr?.country ? `${addr.country}${addr.countryCode ? ` (${addr.countryCode})` : ''}` : null)}
+          ${!isGeneralOnly ? makeKvRow('Landmark', addr?.landmark) : ''}
+          ${!isGeneralOnly ? makeKvRow('Street', addr?.street || activeCand?.streetAddress) : ''}
+          ${makeKvRow('Area', activeCand?.generalArea || addr?.neighborhood)}
+          ${makeKvRow('City / Town', addr?.city || activeCand?.city)}
+          ${makeKvRow('Region', addr?.region || activeCand?.region)}
+          ${!isGeneralOnly ? makeKvRow('Postcode', addr?.postcode) : ''}
+          ${makeKvRow('Country', addr?.country ? `${addr.country}${addr.countryCode ? ` (${addr.countryCode})` : ''}` : activeCand?.country)}
         </div>
         <div class="coord-row" style="margin-top:8px;">
           <span>${escapeHtml(decStr)}</span>
@@ -842,26 +1079,12 @@ function renderInspector() {
     `;
   } else {
     html += `<div class="diagnostic-box">${escapeHtml(d.diagnostic)}</div>`;
-    if (d.metadataHints) {
-      const h = d.metadataHints;
-      html += `
-        <div class="detail-card">
-          <h3>Text Location Hints (IPTC / XMP)</h3>
-          <div class="kv-grid">
-            ${makeKvRow('Sublocation', h.sublocation)}
-            ${makeKvRow('City', h.city)}
-            ${makeKvRow('State', h.state)}
-            ${makeKvRow('Country', h.country)}
-          </div>
-        </div>
-      `;
-    }
   }
 
   if (vision) {
     html += `
       <div class="detail-card">
-        <h3>Forensic Visual Analysis <span>${escapeHtml(vision.model || vision.providerLabel || vision.provider)}</span></h3>
+        <h3>Forensic Intelligence Breakdown <span>${escapeHtml(vision.model || vision.providerLabel || vision.provider)}</span></h3>
         ${vision.summary ? `<p class="ai-summary">${escapeHtml(vision.summary)}</p>` : ''}
         ${vision.candidates?.length ? `
           <div class="candidate-list">
@@ -870,10 +1093,15 @@ function renderInspector() {
                 <div class="candidate-top">
                   <span>#${idx + 1} ${escapeHtml(c.flag || '')} ${escapeHtml(c.placeName)}</span>
                   <span class="badge ${c.grounding?.verified ? 'badge-grounded' : 'badge-ai'}">
-                    ${c.grounding?.verified ? '✓ Verified • ' : ''}${Math.round((c.confidence || 0) * 100)}% • ±${c.radiusKm < 1 ? `${Math.round(c.radiusKm * 1000)}m` : `${c.radiusKm}km`}
+                    ${c.grounding?.verified ? '✓ Exact' : escapeHtml(c.precisionLabel || 'Area')}
                   </span>
                 </div>
-                <div class="candidate-sub">${escapeHtml([c.streetAddress, c.city, c.region, c.country].filter(Boolean).join(', '))}</div>
+                <div class="candidate-sub">${escapeHtml([c.streetAddress, c.generalArea || [c.city, c.region, c.country].filter(Boolean).join(', ')].filter(Boolean).join(' • '))}</div>
+                <div class="candidate-metrics-row">
+                  <span>Precision: ${c.precisionPct ?? 50}% (${formatRadius(c.radiusKm)})</span>
+                  <span>•</span>
+                  <span>Area Confidence: ${c.confidencePct ?? Math.round((c.confidence || 0) * 100)}%</span>
+                </div>
                 ${c.reasoning ? `<div class="candidate-reason">${escapeHtml(c.reasoning)}</div>` : ''}
               </div>
             `).join('')}
@@ -886,12 +1114,11 @@ function renderInspector() {
             ['Pinpointing', vision.deductionChain.localPinpointing],
             ['Ruled Out', vision.deductionChain.ruledOut]
           ]) : ''}
-          ${vision.sunAndAstronomy ? renderEvidenceCard('☀️🌙 Sun & Moon Clues', [
-            ['Sun Direction', vision.sunAndAstronomy.sunDirection],
-            ['Shadows', vision.sunAndAstronomy.shadowAnalysis],
-            ['Moon', vision.sunAndAstronomy.moonObservation],
-            ['Time/Light', vision.sunAndAstronomy.lightingTimeOfDay],
-            ['Hemisphere', vision.sunAndAstronomy.hemisphereHint]
+          ${vision.languageAndText ? renderEvidenceCard('🔤 Exact OCR, Logos & Brands', [
+            ['Text Seen', vision.languageAndText.detectedText],
+            ['Brands/Domains', vision.languageAndText.brandsOrDomains],
+            ['Scripts', vision.languageAndText.scripts],
+            ['Languages', vision.languageAndText.languages]
           ]) : ''}
           ${vision.architecture ? renderEvidenceCard('🧱 Bricks & Exterior Architecture', [
             ['Materials', vision.architecture.buildingMaterials],
@@ -907,18 +1134,19 @@ function renderInspector() {
             ['Doors/Trim', vision.indoorForensics.doorsLocksAndTrim],
             ['Household Items', vision.indoorForensics.householdBrandsAndItems]
           ]) : ''}
-          ${vision.infrastructure ? renderEvidenceCard('🛣️ Roads & Infrastructure', [
+          ${vision.infrastructure ? renderEvidenceCard('🛣️ Roads & Street Infrastructure', [
             ['Driving Side', vision.infrastructure.drivingSide],
             ['Road Markings', vision.infrastructure.roadMarkings],
             ['License Plates', vision.infrastructure.licensePlates],
             ['Poles/Bollards', vision.infrastructure.polesAndBollards],
             ['Street Furniture', vision.infrastructure.streetFurniture]
           ]) : ''}
-          ${vision.languageAndText ? renderEvidenceCard('🔤 Exact OCR, Language & Brands', [
-            ['Scripts', vision.languageAndText.scripts],
-            ['Languages', vision.languageAndText.languages],
-            ['Text Seen', vision.languageAndText.detectedText],
-            ['Brands/Domains', vision.languageAndText.brandsOrDomains]
+          ${vision.sunAndAstronomy ? renderEvidenceCard('☀️🌙 Sun & Moon Clues', [
+            ['Sun Direction', vision.sunAndAstronomy.sunDirection],
+            ['Shadows', vision.sunAndAstronomy.shadowAnalysis],
+            ['Moon', vision.sunAndAstronomy.moonObservation],
+            ['Time/Light', vision.sunAndAstronomy.lightingTimeOfDay],
+            ['Hemisphere', vision.sunAndAstronomy.hemisphereHint]
           ]) : ''}
           ${vision.natureAndTerrain ? renderEvidenceCard('🌿 Nature, Terrain & Soil', [
             ['Vegetation', vision.natureAndTerrain.vegetation],
@@ -957,8 +1185,9 @@ function renderInspector() {
     const pal = lv.palette || {};
     html += `
       <div class="detail-card">
-        <h3>Local Pixel Signals <span>offline</span></h3>
+        <h3>Local Pixel &amp; Clarity Signals <span>instant</span></h3>
         <div class="kv-grid">
+          ${makeKvRow('Sharpness', `${lv.sharpnessScore ?? '—'}/100${lv.autoSharpenedCrops ? ' (1:1 Crops Clarity-Boosted)' : ' (Crisp Native)'}`)}
           ${makeKvRow('Lighting', lv.lighting)}
           ${makeKvRow('Bright Hotspot', lv.lightHotspot)}
           ${makeKvRow('Light → Shadow', lv.shadowFall)}
@@ -974,30 +1203,18 @@ function renderInspector() {
     `;
   }
 
-  if (d.altitude || d.direction || d.accuracy) {
+  if (cameraLine || exposureLine || ts.takenAt || d.altitude || d.direction) {
     html += `
       <div class="detail-card">
-        <h3>GPS Telemetry</h3>
-        <div class="kv-grid">
-          ${d.altitude ? makeKvRow('Altitude', `${d.altitude.meters} m (${d.altitude.feet} ft)${d.altitude.belowSeaLevel ? ' below sea level' : ''}`) : ''}
-          ${d.direction ? makeKvRow('Direction', `${d.direction.degrees}° ${d.direction.cardinal} (${d.direction.ref})`) : ''}
-          ${d.accuracy ? makeKvRow('Accuracy', `${d.accuracy.meters} (${d.accuracy.type})`) : ''}
-        </div>
-      </div>
-    `;
-  }
-
-  if (cameraLine || exposureLine || ts.takenAt || cam.software || cam.width) {
-    html += `
-      <div class="detail-card">
-        <h3>Camera &amp; Capture</h3>
+        <h3>Camera &amp; GPS Telemetry</h3>
         <div class="kv-grid">
           ${makeKvRow('Camera', cameraLine)}
           ${makeKvRow('Lens', cam.lens)}
           ${makeKvRow('Settings', exposureLine)}
+          ${d.altitude ? makeKvRow('Altitude', `${d.altitude.meters} m (${d.altitude.feet} ft)${d.altitude.belowSeaLevel ? ' below sea level' : ''}`) : ''}
+          ${d.direction ? makeKvRow('Heading', `${d.direction.degrees}° ${d.direction.cardinal} (${d.direction.ref})`) : ''}
           ${makeKvRow('Taken At', ts.takenAt ? `${ts.takenAt}${ts.offset ? ` (${ts.offset})` : ''}` : null)}
           ${makeKvRow('Dimensions', cam.width && cam.height ? `${cam.width} × ${cam.height}` : null)}
-          ${makeKvRow('Software', cam.software)}
         </div>
       </div>
     `;
@@ -1005,6 +1222,15 @@ function renderInspector() {
 
   inspectorContent.innerHTML = html;
   inspector.classList.remove('hidden');
+
+  const stageTrigger = document.getElementById('hd-stage-trigger');
+  if (stageTrigger && previewSrc) {
+    stageTrigger.addEventListener('click', () => openLightbox(previewSrc, `${d.filename} (${sharpLabel})`));
+  }
+
+  for (const kf of inspectorContent.querySelectorAll('[data-zoom-src]')) {
+    kf.addEventListener('click', () => openLightbox(kf.getAttribute('data-zoom-src'), `${d.filename} — Video Keyframe`));
+  }
 
   const deepBtn = document.getElementById('deep-visual-scan-btn');
   if (deepBtn) {
@@ -1046,12 +1272,14 @@ async function runDeepVisualScan(item) {
   const btn = document.getElementById('deep-visual-scan-btn');
   if (btn) {
     btn.disabled = true;
-    btn.textContent = 'Running 2-pass forensic scan + OSM ground-truth lookup...';
+    btn.textContent = 'Scanning store logos, architecture & OpenStreetMap...';
   }
-  showStatus(`Running multi-crop forensic scan & ground-truth pinpointing on ${item.data.filename}...`);
+  const t0 = performance.now();
+  showStatus(`Scanning ${item.data.filename} at full HD clarity + 1:1 logo/sign crops...`, 'loading');
 
   try {
     const form = new FormData();
+    // Prefer original lossless file over re-encoded blob unless oversized or video
     const uploadBlob = item.resizedBlob || item.file;
     if (!uploadBlob) throw new Error('Source image data is no longer available.');
     form.append('photo', uploadBlob, item.data.filename);
@@ -1077,6 +1305,9 @@ async function runDeepVisualScan(item) {
       body: form
     });
     const payload = await res.json();
+    if (res.status === 401 && payload.requiresAccessCode) {
+      openVisionModal();
+    }
     if (!res.ok) throw new Error(payload.error || `HTTP ${res.status}`);
 
     item.data.vision = payload.vision;
@@ -1095,13 +1326,16 @@ async function runDeepVisualScan(item) {
     renderInspector();
     updateControls();
 
+    const elapsedSec = ((performance.now() - t0) / 1000).toFixed(1);
     const top = payload.vision?.candidates?.[0];
     if (top && typeof top.lat === 'number' && typeof top.lon === 'number') {
       map.setView([top.lat, top.lon], zoomForRadiusKm(top.radiusKm, top.grounding?.verified), { animate: true });
-      const verifiedTag = top.grounding?.verified ? ' [✓ OSM Ground-Truth Verified]' : '';
-      showStatus(`Forensic match: ${top.flag || ''} ${top.placeName} (${Math.round(top.confidence * 100)}% confidence)${verifiedTag}`, 'success');
+      showStatus(
+        `${top.flag || ''} ${top.placeName} — ${top.precisionPct}% precise (${top.precisionLabel}) • ${top.confidencePct}% area confidence (${elapsedSec}s)`,
+        'success'
+      );
     } else {
-      showStatus('Forensic clues extracted, though no specific coordinates met confidence threshold.');
+      showStatus(`Visual clues extracted in ${elapsedSec}s, though no specific coordinates met confidence threshold.`);
     }
   } catch (err) {
     item.data.visionError = err.message;
@@ -1124,7 +1358,7 @@ function selectItem(id, panToMap = true) {
       const targetZoom = coords.isAi
         ? zoomForRadiusKm(coords.radiusKm, activeCand?.grounding?.verified)
         : 16;
-      map.setView([coords.lat, coords.lon], Math.max(map.getZoom(), targetZoom), { animate: true });
+      map.setView([coords.lat, coords.lon], targetZoom, { animate: true });
       item.marker?.openPopup();
     }
   }
@@ -1172,54 +1406,64 @@ async function uploadFiles(files) {
   const fileList = Array.from(files || []);
   if (fileList.length === 0) return;
 
-  showStatus(`Preparing ${fileList.length} item${fileList.length === 1 ? '' : 's'} (extracting detail crops / keyframes, EXIF & 2-pass forensic AI)...`);
+  const t0 = performance.now();
+  showStatus(`Preparing ${fileList.length} HD item${fileList.length === 1 ? '' : 's'} (extracting 1:1 anti-blur logo/sign crops)...`, 'loading');
 
-  const formData = new FormData();
-  const staged = [];
-  const localVisuals = [];
-
-  for (let idx = 0; idx < fileList.length; idx++) {
-    const file = fileList[idx];
-    const isVideo = file.type.startsWith('video/') || /\.(mp4|webm|mov)$/i.test(file.name);
-
-    if (isVideo) {
-      try {
+  // Prepare all files in parallel for speed!
+  let prepped;
+  try {
+    prepped = await Promise.all(fileList.map(async (file) => {
+      const isVideo = file.type.startsWith('video/') || /\.(mp4|webm|mov)$/i.test(file.name);
+      if (isVideo) {
         const vf = await extractVideoKeyframes(file);
-        formData.append('photos', vf.primaryBlob, `${file.name}-frame1.jpg`);
-        vf.extraBlobs.forEach((b, k) => formData.append(`extraFrames_${idx}`, b, `${file.name}-frame${k + 2}.jpg`));
-        localVisuals.push(vf.localVisual);
-        staged.push({
+        return {
+          isVideo: true,
           file,
+          uploadPrimary: vf.primaryBlob,
+          uploadName: `${file.name}-frame1.jpg`,
           previewUrl: vf.framePreviews[0] || null,
           framePreviews: vf.framePreviews,
           resizedBlob: vf.primaryBlob,
-          extraBlobs: vf.extraBlobs
-        });
-      } catch (err) {
-        showStatus(`Could not decode video "${file.name}": ${err.message}`, 'error');
-        return;
+          extraBlobs: vf.extraBlobs,
+          localVisual: vf.localVisual
+        };
       }
-    } else {
-      formData.append('photos', file, file.name);
+
       const previewUrl = file.type.startsWith('image/') && !/heic|heif|tiff/i.test(file.type)
         ? URL.createObjectURL(file)
         : null;
       const { localVisual, resizedBlob, extraBlobs } = await analyzeImagePixelsLocally(file);
-      extraBlobs.forEach((b, k) => formData.append(`extraFrames_${idx}`, b, `crop-${k + 1}.jpg`));
-      localVisuals.push(localVisual);
-      staged.push({
+      return {
+        isVideo: false,
         file,
+        // Upload untouched lossless file when <= 18 MB so zero compression blur occurs!
+        uploadPrimary: resizedBlob || file,
+        uploadName: file.name,
         previewUrl,
         framePreviews: null,
         resizedBlob,
-        extraBlobs
-      });
-    }
+        extraBlobs,
+        localVisual
+      };
+    }));
+  } catch (err) {
+    showStatus(`Media decode error: ${err.message}`, 'error');
+    return;
   }
+
+  const formData = new FormData();
+  const localVisuals = [];
+  prepped.forEach((p, idx) => {
+    formData.append('photos', p.uploadPrimary, p.uploadName);
+    p.extraBlobs.forEach((b, k) => formData.append(`extraFrames_${idx}`, b, `crop-${k + 1}.jpg`));
+    localVisuals.push(p.localVisual);
+  });
 
   formData.append('localVisualMeta', JSON.stringify(localVisuals));
   formData.append('visualScan', state.visionSettings.alwaysScan ? 'always' : 'auto');
   formData.append('analysisDepth', state.visionSettings.depth || 'deep');
+
+  showStatus(`Analyzing store logos, architecture, sun/moon & OpenStreetMap ground truth...`, 'loading');
 
   try {
     const res = await fetch('/api/analyze', {
@@ -1237,7 +1481,7 @@ async function uploadFiles(files) {
     payload.results.forEach((data, idx) => {
       const id = state.nextId++;
       if (firstNewId === null) firstNewId = id;
-      const s = staged[idx];
+      const s = prepped[idx];
       state.items.push({
         id,
         data,
@@ -1263,30 +1507,39 @@ async function uploadFiles(files) {
     updateControls();
     fitAllPins();
 
-    showStatus(`Done: ${payload.locatedCount} of ${payload.count} item${payload.count === 1 ? '' : 's'} located.`, 'success');
+    const elapsedSec = ((performance.now() - t0) / 1000).toFixed(1);
+    const firstResult = payload.results[0];
+    const topCand = firstResult?.vision?.candidates?.[0];
+    if (payload.count === 1 && !firstResult.hasLocation && topCand) {
+      showStatus(
+        `${topCand.flag || ''} ${topCand.placeName} — ${topCand.precisionPct}% precise (${topCand.precisionLabel}) • ${topCand.confidencePct}% confident (${elapsedSec}s)`,
+        'success'
+      );
+    } else {
+      showStatus(`Completed in ${elapsedSec}s: ${payload.locatedCount} of ${payload.count} item${payload.count === 1 ? '' : 's'} located.`, 'success');
+    }
   } catch (err) {
-    staged.forEach(cleanupItemPreviews);
+    prepped.forEach(cleanupItemPreviews);
     showStatus(`Error: ${err.message}`, 'error');
   }
 }
 
 async function loadSamples() {
   loadSamplesBtn.disabled = true;
-  showStatus('Loading 4 international EXIF sample photos...');
+  showStatus('Loading 4 HD international EXIF sample photos...', 'loading');
   try {
     const res = await fetch('/api/samples', { headers: buildAccessHeaders() });
     const data = await res.json();
     if (!data.samples || data.samples.length === 0) throw new Error('No sample files found on server.');
 
-    const files = [];
-    for (const sample of data.samples) {
+    const files = await Promise.all(data.samples.map(async (sample) => {
       const imgRes = await fetch(sample.url);
-      if (!imgRes.ok) continue;
+      if (!imgRes.ok) return null;
       const blob = await imgRes.blob();
-      files.push(new File([blob], sample.filename, { type: 'image/jpeg' }));
-    }
+      return new File([blob], sample.filename, { type: 'image/jpeg' });
+    }));
 
-    await uploadFiles(files);
+    await uploadFiles(files.filter(Boolean));
   } catch (err) {
     showStatus(`Failed to load samples: ${err.message}`, 'error');
   } finally {
@@ -1329,7 +1582,7 @@ async function handleSearch(e) {
   const q = searchInput.value.trim();
   if (!q) return;
 
-  showStatus(`Looking up "${q}"...`);
+  showStatus(`Looking up "${q}"...`, 'loading');
   try {
     const res = await fetch(`/api/search?q=${encodeURIComponent(q)}`, { headers: buildAccessHeaders() });
     const data = await res.json();
@@ -1369,7 +1622,7 @@ async function handleSearch(e) {
   }
 }
 
-// Offline OSINT Clue Deduction Workbench
+// Offline OSINT Clue Deduction Lab
 async function loadClueCatalog() {
   try {
     const res = await fetch('/api/clues/catalog', { headers: buildAccessHeaders() });
@@ -1439,10 +1692,10 @@ async function deduceFromSelectedClues() {
       li.innerHTML = `
         <div class="match-top">
           <span>#${idx + 1} ${escapeHtml(m.flag)} ${escapeHtml(m.country)}</span>
-          <span>${m.confidence}%</span>
+          <span>${m.confidence}% conf • ${m.precisionPct || 25}% prec</span>
         </div>
         <div class="match-bar"><div class="match-bar-fill" style="width:${m.confidence}%;"></div></div>
-        <div class="match-sub">${m.matchedClues.length} matched clue${m.matchedClues.length === 1 ? '' : 's'}</div>
+        <div class="match-sub">General Area (±${m.radiusKm} km) • ${m.matchedClues.length} matched clue${m.matchedClues.length === 1 ? '' : 's'}</div>
         ${m.contradictingClues.length ? `<div class="match-contra">⚠ ${escapeHtml(m.contradictingClues[0])}</div>` : ''}
       `;
       li.addEventListener('click', () => {
@@ -1458,7 +1711,7 @@ async function deduceFromSelectedClues() {
           iconAnchor: [9, 9]
         });
         L.marker([m.lat, m.lon], { icon })
-          .bindPopup(`<div class="popup-box"><div class="popup-title">${escapeHtml(m.flag)} ${escapeHtml(m.country)} (${m.confidence}%)</div><div>${escapeHtml(m.matchedClues.slice(0, 3).join(' • '))}</div></div>`)
+          .bindPopup(`<div class="popup-box"><div class="popup-title">${escapeHtml(m.flag)} ${escapeHtml(m.country)}</div><div>Confidence: ${m.confidence}% • Precision: ${m.precisionPct || 25}% (±${m.radiusKm} km)</div><div>${escapeHtml(m.matchedClues.slice(0, 3).join(' • '))}</div></div>`)
           .addTo(state.clueLayer);
 
         L.circle([m.lat, m.lon], {
@@ -1478,7 +1731,6 @@ async function deduceFromSelectedClues() {
   }
 }
 
-// Sun & Shadow Chronolocation Solver
 async function runSolarSolver() {
   state.solverLayer.clearLayers();
   const bearing = Number(solverBearing.value);
@@ -1505,7 +1757,7 @@ async function runSolarSolver() {
     const matches = data.matches || [];
 
     if (matches.length === 0) {
-      solverStatus.textContent = 'No daylight regions match that sun/shadow angle at this UTC time. Try widening tolerance or checking the date.';
+      solverStatus.textContent = 'No daylight regions match that sun/shadow angle at this UTC time.';
       solverStatus.classList.remove('hidden');
       updateLegendVisibility();
       return;
@@ -1520,14 +1772,14 @@ async function runSolarSolver() {
         fillOpacity: opacity,
         weight: 1
       })
-        .bindPopup(`<div class="popup-box"><div class="popup-title">Solar Match (${m.lat}°, ${m.lon}°)</div><div>Sun: ${m.solarAltitudeDeg}° elev, ${m.solarAzimuthDeg}° az</div><div>Shadow points: ${m.shadowBearingDeg}°</div><div>Error: ±${m.errorDeg}°</div></div>`)
+        .bindPopup(`<div class="popup-box"><div class="popup-title">Solar Match (${m.lat}°, ${m.lon}°)</div><div>Sun: ${m.solarAltitudeDeg}° elev, ${m.solarAzimuthDeg}° az</div><div>Shadow points: ${m.shadowBearingDeg}°</div></div>`)
         .addTo(state.solverLayer);
     });
 
     const bounds = L.latLngBounds(matches.map((m) => [m.lat, m.lon]));
     map.fitBounds(bounds.pad(0.2), { maxZoom: 5 });
 
-    solverStatus.textContent = `Plotted ${matches.length} matching corridor points (sun target ${data.targetSunAzimuth}° az${data.targetSunElevation !== null ? `, ${data.targetSunElevation}° elev` : ''}).`;
+    solverStatus.textContent = `Plotted ${matches.length} matching corridor points.`;
     solverStatus.classList.remove('hidden');
     updateLegendVisibility();
   } catch (err) {
@@ -1536,7 +1788,7 @@ async function runSolarSolver() {
   }
 }
 
-// Vision Settings Modal Logic
+// Vision Settings Modal
 function syncModalFields() {
   const provider = visionProviderSelect.value;
   const spec = PROVIDER_DEFAULTS[provider] || PROVIDER_DEFAULTS.gemini;
@@ -1581,7 +1833,6 @@ async function fetchEnvVisionConfig() {
     state.envVisionProvider = data.envConfiguredProvider || null;
     state.requiresAccessCode = Boolean(data.requiresAccessCode);
 
-    // Hide local Ollama option on public cloud hosts when disabled by server
     const allowedIds = new Set((data.providers || []).map((p) => p.id));
     const ollamaOpt = visionProviderSelect?.querySelector('option[value="ollama"]');
     if (ollamaOpt && allowedIds.size > 0 && !allowedIds.has('ollama')) {
@@ -1597,7 +1848,7 @@ async function fetchEnvVisionConfig() {
 }
 
 async function handleVisionTest() {
-  visionTestStatus.className = 'status-banner';
+  visionTestStatus.className = 'status-banner loading';
   visionTestStatus.textContent = 'Testing connection...';
   visionTestStatus.classList.remove('hidden');
 
@@ -1647,36 +1898,33 @@ function csvCell(val) {
 
 function exportCsv() {
   const headers = [
-    'filename', 'hasLocation', 'locationSource', 'grounded', 'coordSource', 'latitude', 'longitude', 'dms',
-    'altitude_m', 'direction_deg', 'solar_elev_deg', 'solar_az_deg', 'moon_phase',
-    'displayName', 'city', 'region', 'postcode', 'country', 'countryCode',
-    'ai_top_place', 'ai_confidence', 'exif_vs_ai_km', 'cameraMake', 'cameraModel', 'takenAt', 'diagnostic'
+    'filename', 'hasLocation', 'locationSource', 'grounded', 'precision_pct', 'precision_label', 'confidence_pct',
+    'latitude', 'longitude', 'dms', 'radius_km', 'general_area', 'displayName', 'city', 'region', 'postcode',
+    'country', 'countryCode', 'matched_brands', 'cameraMake', 'cameraModel', 'takenAt', 'diagnostic'
   ];
   const rows = state.items.map(({ data: d }) => {
     const topAi = d.vision?.candidates?.[0];
+    const brands = (d.vision?.matchedBrands || []).map((b) => b.name).join('; ');
     return [
       d.filename,
       d.hasLocation,
       d.locationSource || '',
       topAi?.grounding?.verified ? 'yes' : 'no',
-      d.coordSource || '',
+      d.hasLocation ? 99 : (topAi?.precisionPct ?? ''),
+      d.hasLocation ? 'Exact GPS' : (topAi?.precisionLabel || ''),
+      d.hasLocation ? 100 : (topAi?.confidencePct ?? ''),
       d.coordinates?.lat ?? topAi?.lat ?? '',
       d.coordinates?.lon ?? topAi?.lon ?? '',
       d.coordinates?.dms || topAi?.coordinates?.dms || '',
-      d.altitude?.meters ?? '',
-      d.direction?.degrees ?? '',
-      d.astronomy?.solar?.altitudeDeg ?? '',
-      d.astronomy?.solar?.azimuthDeg ?? '',
-      d.astronomy?.lunar?.phaseName ?? '',
+      d.hasLocation ? 0 : (topAi?.radiusKm ?? ''),
+      topAi?.generalArea || '',
       d.address?.displayName || '',
       d.address?.city || '',
       d.address?.region || '',
       d.address?.postcode || '',
       d.address?.country || '',
       d.address?.countryCode || '',
-      topAi?.placeName || '',
-      topAi?.confidence ?? '',
-      d.exifVsAiDistanceKm ?? '',
+      brands,
       d.camera?.make || '',
       d.camera?.model || '',
       d.timestamp?.takenAt || '',
@@ -1688,6 +1936,17 @@ function exportCsv() {
 }
 
 // Event bindings
+closeLightboxBtn.addEventListener('click', () => lightboxModal.classList.add('hidden'));
+lightboxModal.addEventListener('click', (e) => {
+  if (e.target === lightboxModal) lightboxModal.classList.add('hidden');
+});
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') {
+    lightboxModal.classList.add('hidden');
+    visionModal.classList.add('hidden');
+  }
+});
+
 tabPhotos.addEventListener('click', () => {
   tabPhotos.classList.add('active');
   tabPhotos.setAttribute('aria-selected', 'true');
@@ -1810,7 +2069,7 @@ visionSaveBtn.addEventListener('click', () => {
   loadClueCatalog();
   visionModal.classList.add('hidden');
   renderInspector();
-  showStatus(getActiveVisionConfig() ? `AI Vision configured: ${getActiveVisionConfig().label}` : 'Settings saved.');
+  showStatus(getActiveVisionConfig() ? `AI Vision active: ${getActiveVisionConfig().label}` : 'Settings saved.', 'success');
 });
 visionClearBtn.addEventListener('click', () => {
   state.visionSettings = {

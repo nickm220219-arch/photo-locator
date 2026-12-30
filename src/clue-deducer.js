@@ -1,4 +1,5 @@
 import { countryCodeToFlag } from './geocoder.js';
+import { computePrecisionMetrics } from './brand-intelligence.js';
 
 export const CLUE_CATEGORIES = [
   { id: 'astronomy', label: 'Sun & Moon' },
@@ -57,6 +58,8 @@ export const CLUE_CATALOG = [
   { id: 'bollard_eu_red_white', category: 'infrastructure', label: 'White roadside bollards with red/orange reflector', hint: 'Central/East Europe, AU' },
   { id: 'hydrant_us_classic', category: 'infrastructure', label: 'Classic cast-iron curbside fire hydrant', hint: 'USA / Canada' },
   { id: 'signs_uk_transport', category: 'infrastructure', label: 'Round black-and-white/blue signs & striped crossings', hint: 'UK / Ireland' },
+  { id: 'brand_uk_supermarket', category: 'infrastructure', label: "UK supermarket logo (Sainsbury's orange, Tesco blue/red, Asda lime, Morrisons, Waitrose, Co-op, M&S)", hint: 'United Kingdom' },
+  { id: 'brand_uk_highstreet', category: 'infrastructure', label: 'UK high-street logo (Greggs blue/gold, Boots blue oval, WHSmith, Poundland, Royal Mail EIIR)', hint: 'United Kingdom' },
 
   // Language & Scripts
   { id: 'script_latin', category: 'language', label: 'Latin alphabet (English/European text)', hint: 'Global West / Americas' },
@@ -84,7 +87,7 @@ export const CLUE_CATALOG = [
 const CLUE_MAP = new Map(CLUE_CATALOG.map((c) => [c.id, c]));
 
 const COUNTRIES = [
-  { code: 'GB', name: 'United Kingdom', lat: 51.5074, lon: -0.1278, radiusKm: 350, hem: 'N', drive: 'L', plug: 'G', traits: { sun_south: 2, moon_northern_tilt: 2, brick_uk_victorian: 5, plug_type_g_uk: 6, window_sash_cord: 4, switch_uk_pullcord: 5, drive_left: 4, road_white_center: 2, plate_uk_yellow_rear: 5, signs_uk_transport: 5, pole_wooden: 2, script_latin: 1, veg_temperate_broadleaf: 2 } },
+  { code: 'GB', name: 'United Kingdom', lat: 51.5074, lon: -0.1278, radiusKm: 350, hem: 'N', drive: 'L', plug: 'G', traits: { sun_south: 2, moon_northern_tilt: 2, brick_uk_victorian: 5, plug_type_g_uk: 6, window_sash_cord: 4, switch_uk_pullcord: 5, drive_left: 4, road_white_center: 2, plate_uk_yellow_rear: 5, signs_uk_transport: 5, brand_uk_supermarket: 6, brand_uk_highstreet: 6, pole_wooden: 2, script_latin: 1, veg_temperate_broadleaf: 2 } },
   { code: 'IE', name: 'Ireland', lat: 53.3498, lon: -6.2603, radiusKm: 200, hem: 'N', drive: 'L', plug: 'G', traits: { sun_south: 2, moon_northern_tilt: 2, brick_uk_victorian: 4, plug_type_g_uk: 6, window_sash_cord: 4, switch_uk_pullcord: 4, drive_left: 4, road_white_center: 2, plate_eu_blue: 3, signs_uk_transport: 3, pole_wooden: 2, script_latin: 1, veg_temperate_broadleaf: 3 } },
   { code: 'NL', name: 'Netherlands', lat: 52.3676, lon: 4.9041, radiusKm: 150, hem: 'N', drive: 'R', plug: 'CF', traits: { sun_south: 2, moon_northern_tilt: 2, brick_dutch_gable: 5, plug_type_cf_eu: 4, window_tilt_turn: 4, drive_right: 3, road_white_center: 2, plate_eu_blue: 3, plate_uk_yellow_rear: 3, script_latin: 1, veg_temperate_broadleaf: 2 } },
   { code: 'BE', name: 'Belgium', lat: 50.8503, lon: 4.3517, radiusKm: 130, hem: 'N', drive: 'R', plug: 'CF', traits: { sun_south: 2, moon_northern_tilt: 2, brick_dutch_gable: 4, plug_type_cf_eu: 4, window_tilt_turn: 3, drive_right: 3, road_white_center: 2, plate_eu_blue: 3, pole_concrete_slotted: 2, script_latin: 1, veg_temperate_broadleaf: 2 } },
@@ -186,6 +189,7 @@ export function deduceLocationFromClues(clueIds = []) {
     }
 
     const confidence = Math.max(0, Math.min(98, Math.round((Math.max(0, score) / Math.max(1, maxPossibleRaw)) * 100)));
+    const { precisionPct, precisionLabel } = computePrecisionMetrics(country.radiusKm, 'country', false);
 
     return {
       country: country.name,
@@ -196,6 +200,8 @@ export function deduceLocationFromClues(clueIds = []) {
       radiusKm: country.radiusKm,
       score,
       confidence,
+      precisionPct,
+      precisionLabel,
       matchedClues,
       contradictingClues
     };

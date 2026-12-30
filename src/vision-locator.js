@@ -3,6 +3,11 @@ import { buildCoordinateDetails } from './extractor.js';
 import { haversineKm } from './astronomy.js';
 import { groundVisionCandidates, applyGroundingSnap } from './grounding.js';
 import { validateOllamaBaseUrl } from './security.js';
+import {
+  BRAND_FORENSIC_PROMPT_BLOCK,
+  computePrecisionMetrics,
+  matchDetectedBrands
+} from './brand-intelligence.js';
 
 const GEMINI_FALLBACK_MODELS = ['gemini-3-flash-preview', 'gemini-3.5-flash-lite'];
 
@@ -47,11 +52,20 @@ Examine EVERY macro and micro visual detail across all provided frames/crops bef
 5. Language, Exact OCR & Brands: read EVERY visible character carefully—double-check ornate or small house numbers (do not confuse '1' with '3' or '7'; verify whether street number ranges make sense!), street plaques, shop names, scripts, diacritics, phone prefixes, domain TLDs (.nl, .co.uk, .de, .jp, .br), postal codes, currency formats, local chains.
 6. Nature, Terrain & Geology: specific plant/tree genera (eucalyptus, olive, cypress, birch, Scots pine, coconut/date palm), grass seasonality, soil color (red outback, tropical laterite, volcanic, limestone), mountain/coastal geomorphology.
 7. Landmarks & Cultural Cues: monuments, towers, church spires, transit liveries, bicycles, pedestrian clothing.
-8. Systematic Elimination: narrow Continent -> Country -> City/Region -> Street/Exact Building, explicitly ruling out look-alike countries ("false friends") and calibrating radiusKm honestly (e.g. 0.03 km for an identified storefront/address, 2–15 km for city level, 150–600 km for regional architecture/indoor clues).
+8. Systematic Elimination & Honest General-Area Precision: narrow Continent -> Country -> City/Region -> Street/Exact Building, ruling out look-alike countries ("false friends").
+   - CRITICAL HONESTY RULE: If the exact building or street CANNOT be determined from the image (e.g. a generic UK high-street aisle, a Sainsbury's/Tesco carrier bag indoors, or a residential brick street with no readable street plaque), DO NOT invent a fake street address! Instead, set precisionTier to 'city', 'region', or 'country', give the accurate generalArea (e.g. "Greater London, UK", "Northern England, UK", or "United Kingdom (Nationwide)"), and set radiusKm realistically (e.g. 15–35 km for a metro area, 80–150 km for a region, 320 km for UK nationwide) so the app can compute the exact spatial precision percentage honestly.
+${BRAND_FORENSIC_PROMPT_BLOCK}
 
 Return STRICT JSON only (no markdown prose outside JSON) matching this exact schema:
 {
-  "summary": "Concise 1-2 sentence synthesis of the location and strongest proof.",
+  "summary": "Concise 1-2 sentence synthesis of the location (or general area) and strongest visual proof.",
+  "detectedBrands": [
+    {
+      "name": "Exact store/brand/organization name (e.g. Sainsbury's, Tesco Express, Greggs, Boots, TfL)",
+      "logoOrVisualCue": "Specific logo color, badge, font, price tag, or van livery seen",
+      "footprintRegion": "Where this brand operates (e.g. United Kingdom only, Northern England only)"
+    }
+  ],
   "deductionChain": {
     "regionNarrowing": "How broad region/continent was established",
     "countryNarrowing": "Specific national clues locking in the country",
@@ -114,8 +128,9 @@ Return STRICT JSON only (no markdown prose outside JSON) matching this exact sch
     {
       "rank": 1,
       "precisionTier": "exact_poi_or_address | street_or_intersection | neighborhood | city | region | country",
-      "placeName": "Exact venue/landmark/address or city/region name",
-      "streetAddress": "Street + house number if known, else null",
+      "placeName": "Exact venue/landmark/address OR General Area name if exact spot is unknown",
+      "generalArea": "Broader general area description (e.g. 'Greater London, UK' or 'Northern England, UK')",
+      "streetAddress": "Street + house number ONLY if genuinely known/readable, else null",
       "city": "string or null",
       "region": "string or null",
       "country": "Country name",
@@ -124,8 +139,9 @@ Return STRICT JSON only (no markdown prose outside JSON) matching this exact sch
       "lon": 0.0,
       "radiusKm": 25,
       "confidence": 0.78,
-      "searchQueries": ["1 to 3 specific OpenStreetMap search queries ordered most-specific first, e.g. 'ShopName Street City', 'ShopName City'"],
-      "reasoning": "Why this candidate best fits all visual clues"
+      "whatWouldNarrowFurther": "If exact address is unknown, 1 short phrase on what clue is missing (else null)",
+      "searchQueries": ["1 to 3 specific OpenStreetMap search queries ordered most-specific first, e.g. 'Sainsburys Local Clapham High Street London'"],
+      "reasoning": "Why this candidate or general area best fits all visual & brand clues"
     }
   ]
 }`;
@@ -265,11 +281,24 @@ function normalizeCandidate(c, idx) {
   const countryCode = typeof c?.countryCode === 'string'
     ? c.countryCode.trim().toUpperCase().slice(0, 2)
     : '';
+  const groundedVerified = Boolean(c?.grounding?.verified);
+  const finalRadiusKm = Number(clampedRadius.toFixed(2));
+  const { precisionPct, precisionLabel, isExact } = computePrecisionMetrics(finalRadiusKm, tier, groundedVerified);
+  const confidencePct = Math.round(confidence * 100);
+  const generalArea = c?.generalArea
+    || [c?.city, c?.region, c?.country].filter(Boolean).join(', ')
+    || c?.placeName
+    || null;
 
   return {
     rank: Number(c?.rank) || idx + 1,
-    precisionTier: typeof c?.precisionTier === 'string' ? c.precisionTier : null,
+    precisionTier: tier,
+    isExact,
+    precisionPct,
+    precisionLabel,
+    confidencePct,
     placeName: c?.placeName || c?.city || c?.country || `Candidate ${idx + 1}`,
+    generalArea,
     streetAddress: c?.streetAddress || null,
     city: c?.city || null,
     region: c?.region || null,
@@ -279,8 +308,9 @@ function normalizeCandidate(c, idx) {
     lat: validCoords ? Number(lat.toFixed(6)) : null,
     lon: validCoords ? Number(lon.toFixed(6)) : null,
     coordinates: validCoords ? buildCoordinateDetails(lat, lon) : null,
-    radiusKm: clampedRadius,
+    radiusKm: finalRadiusKm,
     confidence: Number(confidence.toFixed(2)),
+    whatWouldNarrowFurther: c?.whatWouldNarrowFurther || null,
     searchQueries: Array.isArray(c?.searchQueries)
       ? c.searchQueries.filter((q) => typeof q === 'string' && q.trim()).slice(0, 4)
       : [],
@@ -304,8 +334,9 @@ export function parseVisionResponse(rawText) {
     .filter((c) => c.lat !== null && c.lon !== null)
     .slice(0, 3);
 
-  return {
+  const baseResult = {
     summary: typeof parsed?.summary === 'string' ? parsed.summary : '',
+    detectedBrands: Array.isArray(parsed?.detectedBrands) ? parsed.detectedBrands : [],
     deductionChain: parsed?.deductionChain || null,
     sunAndAstronomy: parsed?.sunAndAstronomy || null,
     architecture: parsed?.architecture || null,
@@ -317,6 +348,8 @@ export function parseVisionResponse(rawText) {
     clues: Array.isArray(parsed?.clues) ? parsed.clues : [],
     candidates
   };
+  baseResult.matchedBrands = matchDetectedBrands(baseResult);
+  return baseResult;
 }
 
 function buildUserContextPrompt(contextMetadata = {}, imageCount = 1) {
@@ -343,6 +376,7 @@ async function callVisionModel({
   systemPrompt,
   userPrompt,
   config,
+  thinkingBudget = 768,
   fetchImpl = fetch
 }) {
   const encodedImages = images.map((img) => ({
@@ -369,18 +403,24 @@ async function callVisionModel({
 
     for (const modelName of candidateModels) {
       const url = `${config.baseUrl}/v1beta/models/${encodeURIComponent(modelName)}:generateContent?key=${encodeURIComponent(config.apiKey)}`;
+      const supportsThinkingBudget = /gemini-3|gemini-2\.5/i.test(modelName);
+      const genConfig = {
+        temperature: 0.12,
+        responseMimeType: 'application/json'
+      };
+      if (supportsThinkingBudget && Number.isFinite(thinkingBudget) && thinkingBudget >= 0) {
+        genConfig.thinkingConfig = { thinkingBudget };
+      }
+
       const res = await fetchImpl(url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           system_instruction: { parts: [{ text: systemPrompt }] },
           contents: [{ role: 'user', parts: userParts }],
-          generationConfig: {
-            temperature: 0.15,
-            responseMimeType: 'application/json'
-          }
+          generationConfig: genConfig
         }),
-        signal: AbortSignal.timeout(55000)
+        signal: AbortSignal.timeout(45000)
       });
       const data = await res.json();
       if (!res.ok) {
@@ -503,11 +543,22 @@ export async function analyzePhotoVisually(
   };
 }
 
+function refreshCandidateMetrics(candidates = []) {
+  return candidates.map((cand) => {
+    const metrics = computePrecisionMetrics(cand.radiusKm, cand.precisionTier, Boolean(cand.grounding?.verified));
+    return {
+      ...cand,
+      ...metrics,
+      confidencePct: Math.round((cand.confidence || 0) * 100)
+    };
+  });
+}
+
 /**
  * Multi-Stage Forensic Visual Geolocation Pipeline:
- *   Stage 1: Multi-Image / High-Res Detail Crop Forensic Vision Scan
- *   Stage 2: Live OpenStreetMap (Photon) & Wikipedia Ground-Truth Pinpointing
- *   Stage 3: Pass 2 Visual Verification & OCR/Address Disambiguation
+ *   Stage 1: Multi-Image / High-Res Detail Crop Forensic Vision Scan (with tuned thinking budget for speed)
+ *   Stage 2: Live OpenStreetMap (Photon + Overpass Multi-Brand) & Wikipedia Ground-Truth Pinpointing
+ *   Stage 3: Smart Conditional Pass 2 Visual Verification (fast-skipped when OSM already achieves high-score lock)
  */
 export async function runForensicVisualPipeline({
   primaryImage,
@@ -518,6 +569,7 @@ export async function runForensicVisualPipeline({
   fetchImpl = fetch,
   groundingFetchImpl = fetch
 }) {
+  const startedAt = Date.now();
   const config = detectConfiguredProvider(overrideConfig);
   if (!config) {
     throw new Error('No AI Vision provider configured. Open AI Vision Settings to add a Gemini, OpenAI, OpenRouter, or local Ollama model.');
@@ -539,23 +591,38 @@ export async function runForensicVisualPipeline({
     systemPrompt: VISION_SYSTEM_PROMPT,
     userPrompt: pass1Prompt,
     config,
+    thinkingBudget: analysisDepth === 'fast' ? 256 : 768,
     fetchImpl
   });
 
   const pass1Parsed = parseVisionResponse(pass1Call.rawText);
 
-  // Stage 2: Ground-Truth Lookup on OpenStreetMap Photon + Wikipedia
-  const groundedStage = await groundVisionCandidates(pass1Parsed.candidates, groundingFetchImpl);
+  // Stage 2: Ground-Truth Lookup on OpenStreetMap Photon + Overpass Multi-Store + Wikipedia
+  const groundedStage = await groundVisionCandidates(
+    pass1Parsed.candidates,
+    groundingFetchImpl,
+    pass1Parsed.matchedBrands
+  );
   let finalResult = {
     ...pass1Parsed,
-    candidates: groundedStage.candidates
+    candidates: refreshCandidateMetrics(groundedStage.candidates)
   };
   let passesRun = 1;
   let finalModel = pass1Call.usedModel;
 
-  // Stage 3: Pass 2 Forensic Verification when deep mode is active and grounding hits or uncertainty exist
-  const topConf = finalResult.candidates[0]?.confidence ?? 0;
+  // Smart Fast-Skip: If Stage 2 already locked a high-confidence, unambiguous OSM match (score >= 11 and snapped <= 40m),
+  // skip Pass 2 to return in ~3-5s! Run Pass 2 whenever OCR digits/addresses differed, competing hits exist, or confidence < 0.85.
+  const topCand = finalResult.candidates[0];
+  const topConf = topCand?.confidence ?? 0;
+  const alreadyUnambiguouslyLocked = Boolean(
+    topCand?.grounding?.verified
+    && (topCand.groundingScore || 0) >= 11
+    && (topCand.grounding.snappedDistanceKm ?? 1) <= 0.04
+    && topConf >= 0.92
+  );
+
   const shouldRunPass2 = analysisDepth !== 'fast'
+    && !alreadyUnambiguouslyLocked
     && (groundedStage.allHits.length > 0 || (finalResult.candidates.length > 0 && topConf < 0.85));
 
   if (shouldRunPass2) {
@@ -568,39 +635,45 @@ export async function runForensicVisualPipeline({
         'PASS 1 INITIAL HYPOTHESIS:',
         JSON.stringify({
           summary: pass1Parsed.summary,
+          detectedBrands: pass1Parsed.matchedBrands?.map((b) => b.name) || [],
           detectedText: pass1Parsed.languageAndText?.detectedText || [],
           candidates: pass1Parsed.candidates.map((c) => ({
             rank: c.rank,
             precisionTier: c.precisionTier,
             placeName: c.placeName,
+            generalArea: c.generalArea,
             streetAddress: c.streetAddress,
             city: c.city,
             country: c.country,
             countryCode: c.countryCode,
             lat: c.lat,
             lon: c.lon,
+            radiusKm: c.radiusKm,
             confidence: c.confidence
           }))
         }),
         hitLines.length > 0
           ? `REAL-WORLD OPENSTREETMAP / WIKIPEDIA RECORDS FOUND NEARBY:\n${hitLines.join('\n')}`
-          : 'No exact POI match returned from OSM search; double-check all visual clues, OCR digits, architecture, and regional details for contradictions.',
+          : 'No exact POI match returned from OSM search; double-check all store logos, OCR digits, architecture, and regional details. If exact street/branch is not visible, report the true General Area and realistic radiusKm honestly.',
         'Re-inspect the image(s) carefully, resolve any OCR digit errors or look-alike country traps, adopt exact verified OSM/Wikipedia coordinates ONLY if they genuinely match the visible scene, and return the complete final strict JSON.'
       ].join('\n\n');
 
-      // Send primary image + up to 2 detail crops/frames for crisp OCR & hardware verification
       const pass2Call = await callVisionModel({
         images: allImages.slice(0, 3),
         systemPrompt: VERIFICATION_SYSTEM_PROMPT,
         userPrompt: verifyPrompt,
         config,
+        thinkingBudget: 384,
         fetchImpl
       });
 
       const pass2Parsed = parseVisionResponse(pass2Call.rawText);
       if (pass2Parsed.candidates.length > 0) {
-        const regrounded = await groundVisionCandidates(pass2Parsed.candidates, groundingFetchImpl);
-        // Also snap any Pass 2 candidate that adopted coordinates within 150m of a Stage 2 grounding record
+        const mergedBrands = matchDetectedBrands({
+          ...pass2Parsed,
+          detectedBrands: [...(pass1Parsed.detectedBrands || []), ...(pass2Parsed.detectedBrands || [])]
+        });
+        const regrounded = await groundVisionCandidates(pass2Parsed.candidates, groundingFetchImpl, mergedBrands);
         const snappedCandidates = regrounded.candidates.map((cand) => {
           if (cand.grounding?.verified || typeof cand.lat !== 'number' || typeof cand.lon !== 'number') {
             return cand;
@@ -613,6 +686,8 @@ export async function runForensicVisualPipeline({
 
         finalResult = {
           summary: pass2Parsed.summary || pass1Parsed.summary,
+          detectedBrands: pass2Parsed.detectedBrands?.length ? pass2Parsed.detectedBrands : pass1Parsed.detectedBrands,
+          matchedBrands: mergedBrands,
           deductionChain: pass2Parsed.deductionChain || pass1Parsed.deductionChain,
           sunAndAstronomy: pass2Parsed.sunAndAstronomy || pass1Parsed.sunAndAstronomy,
           architecture: pass2Parsed.architecture || pass1Parsed.architecture,
@@ -622,7 +697,7 @@ export async function runForensicVisualPipeline({
           natureAndTerrain: pass2Parsed.natureAndTerrain || pass1Parsed.natureAndTerrain,
           landmarks: pass2Parsed.landmarks || pass1Parsed.landmarks,
           clues: pass2Parsed.clues?.length ? pass2Parsed.clues : pass1Parsed.clues,
-          candidates: snappedCandidates
+          candidates: refreshCandidateMetrics(snappedCandidates)
         };
         passesRun = 2;
         finalModel = pass2Call.usedModel;
@@ -642,7 +717,8 @@ export async function runForensicVisualPipeline({
       passes: passesRun,
       framesAnalyzed: allImages.length,
       grounded: anyGrounded,
-      groundingCandidatesChecked: groundedStage.allHits.length
+      groundingCandidatesChecked: groundedStage.allHits.length,
+      durationMs: Date.now() - startedAt
     },
     ...finalResult
   };

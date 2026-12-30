@@ -9,7 +9,7 @@ const OUT_DIR = path.resolve(__dirname, '..', 'public', 'samples');
 const SAMPLES = [
   {
     filename: 'london-big-ben.jpg',
-    color: [37, 99, 135],
+    color: [[18, 52, 96], [56, 128, 182], [218, 178, 120], [42, 54, 72]],
     make: 'Apple',
     model: 'iPhone 15 Pro',
     dateTimeOriginal: '2026:05:14 10:15:30',
@@ -20,7 +20,7 @@ const SAMPLES = [
   },
   {
     filename: 'tokyo-tower.jpg',
-    color: [185, 68, 56],
+    color: [[24, 20, 62], [185, 64, 82], [244, 146, 86], [28, 32, 52]],
     make: 'Sony',
     model: 'ILCE-7CM2',
     dateTimeOriginal: '2026:06:02 18:42:10',
@@ -31,7 +31,7 @@ const SAMPLES = [
   },
   {
     filename: 'sydney-opera-house.jpg',
-    color: [22, 128, 148],
+    color: [[12, 84, 148], [46, 168, 210], [232, 236, 238], [16, 76, 118]],
     make: 'Canon',
     model: 'EOS R6 Mark II',
     dateTimeOriginal: '2026:03:21 09:05:45',
@@ -42,7 +42,7 @@ const SAMPLES = [
   },
   {
     filename: 'rio-christ-redeemer.jpg',
-    color: [42, 130, 98],
+    color: [[20, 108, 142], [74, 178, 152], [44, 128, 84], [24, 62, 54]],
     make: 'Google',
     model: 'Pixel 9 Pro',
     dateTimeOriginal: '2026:07:19 15:20:00',
@@ -57,8 +57,8 @@ async function main() {
   await fs.mkdir(OUT_DIR, { recursive: true });
   for (const sample of SAMPLES) {
     const buf = createJpegWithExif({
-      width: 160,
-      height: 100,
+      width: 640,
+      height: 400,
       color: sample.color,
       make: sample.make,
       model: sample.model,
@@ -70,7 +70,7 @@ async function main() {
     });
     const outPath = path.join(OUT_DIR, sample.filename);
     await fs.writeFile(outPath, buf);
-    console.log(`Generated ${outPath} (${buf.length} bytes)`);
+    console.log(`Generated crisp 640x400 ${outPath} (${buf.length} bytes)`);
   }
 }
 

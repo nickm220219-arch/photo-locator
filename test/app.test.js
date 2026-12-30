@@ -16,6 +16,10 @@ import {
   haversineKm
 } from '../src/astronomy.js';
 import { deduceLocationFromClues } from '../src/clue-deducer.js';
+import {
+  computePrecisionMetrics,
+  matchDetectedBrands
+} from '../src/brand-intelligence.js';
 import { groundVisionCandidates } from '../src/grounding.js';
 import {
   analyzePhotoVisually,
@@ -597,4 +601,76 @@ test('enforces cloud SSRF protection, security headers, scan rate limits, and op
     else process.env.APP_ACCESS_CODE = prevCode;
     await new Promise((resolve) => server.close(resolve));
   }
+});
+
+test('recognizes UK & global store logos (Sainsbury\'s, Tesco, Greggs, Boots, Booths, Penneys, TfL) and computes exact vs general-area precision %', async () => {
+  const brands = matchDetectedBrands({
+    summary: "High street showing a Sainsbury's Local next to Greggs and Boots near an Underground roundel.",
+    languageAndText: {
+      detectedText: ['TESCO EXPRESS', 'Clubcard', 'BOOTHS'],
+      brandsOrDomains: ['Penneys']
+    }
+  });
+  const ids = new Set(brands.map((b) => b.id));
+  assert.ok(ids.has('sainsburys'), 'Should detect Sainsbury\'s');
+  assert.ok(ids.has('tesco'), 'Should detect Tesco');
+  assert.ok(ids.has('greggs'), 'Should detect Greggs');
+  assert.ok(ids.has('boots'), 'Should detect Boots');
+  assert.ok(ids.has('booths'), 'Should detect Booths (Northern England)');
+  assert.ok(ids.has('penneys_ie'), 'Should detect Penneys (Republic of Ireland)');
+  assert.ok(ids.has('tfl_london'), 'Should detect Transport for London');
+
+  // Precision % metrics: pinpoint vs city vs country-wide general area
+  const pinpoint = computePrecisionMetrics(0.03, 'exact_poi_or_address', true);
+  assert.ok(pinpoint.precisionPct >= 98);
+  assert.equal(pinpoint.isExact, true);
+  assert.equal(pinpoint.precisionLabel, 'Exact Pinpoint');
+
+  const cityGeneral = computePrecisionMetrics(18, 'city', false);
+  assert.ok(cityGeneral.precisionPct >= 52 && cityGeneral.precisionPct <= 66);
+  assert.equal(cityGeneral.isExact, false);
+  assert.equal(cityGeneral.precisionLabel, 'General City / Town Area');
+
+  const ukWideGeneral = computePrecisionMetrics(330, 'country', false);
+  assert.ok(ukWideGeneral.precisionPct >= 20 && ukWideGeneral.precisionPct <= 35);
+  assert.equal(ukWideGeneral.isExact, false);
+  assert.equal(ukWideGeneral.precisionLabel, 'General Country Area');
+
+  // Multi-store Overpass co-location pinpointing (e.g. Sainsbury's within 135m of Greggs)
+  const coLocatedCand = {
+    rank: 1,
+    precisionTier: 'city',
+    placeName: 'Manchester High Street Area',
+    city: 'Manchester',
+    country: 'United Kingdom',
+    countryCode: 'GB',
+    lat: 53.4808,
+    lon: -2.2426,
+    radiusKm: 15,
+    confidence: 0.86,
+    searchQueries: []
+  };
+
+  const mockOverpassFetch = async (url) => {
+    if (url.includes('overpass-api.de')) {
+      return {
+        ok: true,
+        async json() {
+          return {
+            elements: [{
+              lat: 53.4819,
+              lon: -2.2391,
+              tags: { name: 'Greggs', 'addr:street': 'Piccadilly', 'addr:housenumber': '47', 'addr:city': 'Manchester', 'addr:postcode': 'M1 2AP' }
+            }]
+          };
+        }
+      };
+    }
+    return { ok: true, async json() { return { features: [], query: { pages: {} } }; } };
+  };
+
+  const coGrounded = await groundVisionCandidates([coLocatedCand], mockOverpassFetch, ["Sainsbury's", 'Greggs']);
+  assert.equal(coGrounded.candidates[0].grounding?.verified, true);
+  assert.match(coGrounded.candidates[0].grounding.source, /Multi-Store Intersection/);
+  assert.equal(coGrounded.candidates[0].streetAddress, 'Piccadilly 47');
 });
