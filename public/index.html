@@ -27,7 +27,7 @@
           <h1>GeoForensics Studio</h1>
           <span class="version-chip">HD v3</span>
         </div>
-        <span class="privacy-pill">Persistent Storage Vault • 1:1 Anti-Blur Zoom • UK &amp; Global Store Logos</span>
+        <span class="privacy-pill">🔒 AES-256-GCM Private Encrypted Vault • 1:1 Anti-Blur Zoom • UK &amp; Global Logos</span>
       </div>
     </div>
 
@@ -46,8 +46,8 @@
     </form>
 
     <div class="header-actions">
-      <button id="storage-modal-btn" class="btn btn-secondary btn-sm" title="Browse all saved scans, chats, searches &amp; download full backup">
-        🗄️ Storage: <span id="storage-count">0</span>
+      <button id="storage-modal-btn" class="btn btn-secondary btn-sm" title="Your private AES-256-GCM encrypted vault (only accessible by you)">
+        🔒 Vault: <span id="storage-count">0</span>
       </button>
       <button id="training-modal-btn" class="btn btn-secondary btn-sm" title="View & manage user-trained location lessons">
         🎓 Trained: <span id="training-count">0</span>
@@ -214,11 +214,11 @@
   <div id="storage-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="storage-modal-title">
     <div class="modal-card modal-wide">
       <div class="modal-header">
-        <h2 id="storage-modal-title">🗄️ Persistent Storage Vault</h2>
+        <h2 id="storage-modal-title">🔒 Private Encrypted Vault (AES-256-GCM)</h2>
         <button id="close-storage-modal" class="btn btn-ghost btn-xs" aria-label="Close storage vault">✕</button>
       </div>
       <p class="modal-desc">
-        Everything you scan, every Light Gemini research chat, every manual location search, and every training lesson is automatically saved here. Reload any past photo onto the map or download a full JSON backup anytime.
+        Every photo, forensic report, Light Gemini chat, and search is <strong>encrypted at rest with AES-256-GCM</strong> using a unique per-user key and locked strictly to your browser session. Other visitors can never view or access your photos. Only anonymized location corrections you submit train the AI.
       </p>
       <div id="storage-stats-bar" class="storage-stats-bar"></div>
       <div class="storage-toolbar">
@@ -243,7 +243,7 @@
         <button id="close-training-modal" class="btn btn-ghost btn-xs" aria-label="Close training memory">✕</button>
       </div>
       <p class="modal-desc">
-        Every time you click <strong>Yes</strong>, <strong>Not Precise Enough</strong>, or <strong>No (Wrong)</strong> on a photo, the lesson is stored here and automatically injected into future scans and Light Gemini research so the locator gets smarter over time.
+        Your <strong>Yes</strong>, <strong>Not Precise Enough</strong>, and <strong>No (Wrong)</strong> feedback is encrypted at rest (AES-256-GCM). Only you can view or delete your submitted entries here, while anonymized geographic &amp; brand patterns help train the AI locator.
       </p>
       <div id="training-stats-bar" class="training-stats-bar"></div>
       <ul id="training-entries-list" class="training-entries-list"></ul>
@@ -265,7 +265,7 @@
         <button id="close-vision-modal" class="btn btn-ghost btn-xs" aria-label="Close settings">✕</button>
       </div>
       <p class="modal-desc">
-        Configure forensic visual analysis (UK &amp; global store logos, sun/moon, bricks, sockets, signs, and live OpenStreetMap pinpointing). All scans, chats, and lessons are stored in your Storage Vault and can be exported or deleted anytime.
+        Configure forensic visual analysis (UK &amp; global store logos, sun/moon, bricks, sockets, signs, and live OpenStreetMap pinpointing). Your photos, reports, and chats are encrypted at rest (AES-256-GCM) and private to your browser session.
       </p>
       <div class="modal-fields">
         <label class="field hidden" id="vision-access-code-field">

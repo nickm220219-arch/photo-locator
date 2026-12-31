@@ -2620,8 +2620,8 @@ if (storageBackupBtn) {
       const res = await fetch('/api/storage/export', { headers: buildAccessHeaders() });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const text = await res.text();
-      downloadBlob(text, `geoforensics-full-backup-${new Date().toISOString().slice(0, 10)}.json`, 'application/json');
-      showStatus('Downloaded full backup of all scans, chats, searches, and training memory.', 'success');
+      downloadBlob(text, `geoforensics-private-backup-${new Date().toISOString().slice(0, 10)}.json`, 'application/json');
+      showStatus('Downloaded private backup of your encrypted scans, chats, searches, and training lessons.', 'success');
     } catch (err) {
       showStatus(`Backup failed: ${err.message}`, 'error');
     }

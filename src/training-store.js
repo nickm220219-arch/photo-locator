@@ -2,18 +2,31 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import {
+  loadOrCreateMasterKey,
+  deriveScopedKey,
+  encryptJson,
+  decryptJson
+} from './crypto-vault.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const DEFAULT_STORE_PATH = path.resolve(__dirname, '..', 'data', 'training-memory.json');
+const DEFAULT_STORE_PATH = path.resolve(__dirname, '..', 'data', 'training-memory.enc');
 const MAX_ENTRIES = 250;
+const TRAINING_AAD = 'geoforensics:ai-training-memory:v1';
 
 let fallbackMemory = [];
 
 function resolveStorePath(customPath) {
   if (customPath) return customPath;
   if (process.env.TRAINING_DATA_PATH) return process.env.TRAINING_DATA_PATH;
-  if (process.env.DATA_DIR) return path.join(process.env.DATA_DIR, 'training-memory.json');
+  if (process.env.DATA_DIR) return path.join(process.env.DATA_DIR, 'training-memory.enc');
   return DEFAULT_STORE_PATH;
+}
+
+async function getTrainingKey(filePath) {
+  const dir = path.dirname(filePath);
+  const masterKey = await loadOrCreateMasterKey(dir);
+  return deriveScopedKey(masterKey, 'ai-training-memory');
 }
 
 function tokenize(str) {
@@ -25,13 +38,22 @@ function tokenize(str) {
     .filter((t) => t.length >= 2);
 }
 
+/**
+ * Loads AES-256-GCM encrypted training lessons from disk.
+ * Automatically migrates legacy unencrypted JSON if present.
+ */
 export async function loadTrainingMemory(customPath = null) {
   const filePath = resolveStorePath(customPath);
   try {
-    const raw = await fs.readFile(filePath, 'utf8');
-    const parsed = JSON.parse(raw);
-    if (Array.isArray(parsed)) return parsed;
-    return [];
+    const rawBuf = await fs.readFile(filePath);
+    if (rawBuf.length >= 4 && rawBuf.subarray(0, 4).toString('ascii') === 'GFV1') {
+      const key = await getTrainingKey(filePath);
+      const parsed = decryptJson(rawBuf, key, TRAINING_AAD);
+      return Array.isArray(parsed) ? parsed : [];
+    }
+    // Legacy plaintext migration support
+    const parsed = JSON.parse(rawBuf.toString('utf8'));
+    return Array.isArray(parsed) ? parsed : [];
   } catch {
     return customPath ? [] : [...fallbackMemory];
   }
@@ -44,7 +66,11 @@ async function saveTrainingMemory(entries, customPath = null) {
 
   try {
     await fs.mkdir(path.dirname(filePath), { recursive: true });
-    await fs.writeFile(filePath, JSON.stringify(trimmed, null, 2), 'utf8');
+    const key = await getTrainingKey(filePath);
+    const encrypted = encryptJson(trimmed, key, TRAINING_AAD);
+    const tmp = `${filePath}.${process.pid}.${Math.random().toString(36).slice(2, 7)}.tmp`;
+    await fs.writeFile(tmp, encrypted, { mode: 0o600 });
+    await fs.rename(tmp, filePath);
   } catch {
     // Graceful fallback to in-memory store on read-only filesystems
   }
@@ -58,6 +84,7 @@ export async function addTrainingFeedback(payload = {}, customPath = null) {
 
   const entry = {
     id: crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+    ownerId: payload.ownerId ? String(payload.ownerId).slice(0, 64) : null,
     createdAt: new Date().toISOString(),
     verdict,
     filename: String(payload.filename || 'photo').slice(0, 120),
@@ -81,41 +108,65 @@ export async function addTrainingFeedback(payload = {}, customPath = null) {
   const existing = await loadTrainingMemory(customPath);
   existing.push(entry);
   await saveTrainingMemory(existing, customPath);
-  return entry;
+
+  const { ownerId: _omit, ...publicEntry } = entry;
+  return publicEntry;
 }
 
-export async function deleteTrainingEntry(id, customPath = null) {
+/**
+ * Deletes a training entry. When ownerId is provided, strictly enforces that users
+ * can ONLY delete their own submitted training entries.
+ */
+export async function deleteTrainingEntry(id, customPath = null, ownerId = null) {
   const existing = await loadTrainingMemory(customPath);
-  const filtered = existing.filter((e) => e.id !== id);
+  const filtered = existing.filter((e) => {
+    if (e.id !== id) return true;
+    if (ownerId && e.ownerId !== ownerId) return true;
+    return false;
+  });
   const deleted = filtered.length !== existing.length;
   if (deleted) {
     await saveTrainingMemory(filtered, customPath);
   }
-  return { deleted, count: filtered.length };
+  const visibleCount = ownerId
+    ? filtered.filter((e) => e.ownerId === ownerId).length
+    : filtered.length;
+  return { deleted, count: visibleCount };
 }
 
-export async function getTrainingStats(customPath = null) {
-  const entries = await loadTrainingMemory(customPath);
+/**
+ * Returns training stats. When ownerId is provided, ONLY returns that uploader's own
+ * entries so other users can never see another person's filenames or private notes,
+ * while aiGlobalTotal reflects how many anonymized lessons train the AI overall.
+ */
+export async function getTrainingStats(customPath = null, ownerId = null) {
+  const allEntries = await loadTrainingMemory(customPath);
+  const scoped = ownerId
+    ? allEntries.filter((e) => e.ownerId === ownerId)
+    : allEntries;
+
   let correct = 0;
   let imprecise = 0;
   let wrong = 0;
-  for (const e of entries) {
+  for (const e of scoped) {
     if (e.verdict === 'correct') correct++;
     else if (e.verdict === 'imprecise') imprecise++;
     else if (e.verdict === 'wrong') wrong++;
   }
   return {
-    total: entries.length,
+    encryptedAtRest: true,
+    total: scoped.length,
+    aiGlobalTotal: allEntries.length,
     correct,
     imprecise,
     wrong,
-    entries: [...entries].reverse().slice(0, 50)
+    entries: [...scoped].reverse().slice(0, 50).map(({ ownerId: _omit, ...pub }) => pub)
   };
 }
 
 /**
- * Retrieves the most relevant user-trained corrections & verified examples for the current scan
- * so the AI learns from past mistakes (e.g. Loughton vs Greenwich Sainsbury's!).
+ * Retrieves anonymized geographic & visual correction lessons exclusively for the AI
+ * being trained (never exposes uploader IDs, filenames, or raw photos).
  */
 export async function retrieveRelevantTrainingMemory({
   brands = [],
@@ -137,17 +188,14 @@ export async function retrieveRelevantTrainingMemory({
   const scored = entries.map((entry, idx) => {
     let score = 0;
 
-    // Strongest match: shared store brand (e.g. Sainsbury's, Tesco, Greggs)
     for (const b of (entry.brands || [])) {
       if (queryBrands.has(b.toLowerCase())) score += 6;
     }
 
-    // Country match
     if (cc && (entry.actualCountryCode === cc || entry.predictedCountryCode === cc)) {
       score += 2.5;
     }
 
-    // Keyword / architectural / signage overlap
     const entryTokens = tokenize([
       entry.predictedPlace,
       entry.actualPlace,
@@ -163,18 +211,29 @@ export async function retrieveRelevantTrainingMemory({
     }
     score += Math.min(6, tokenHits * 1.2);
 
-    // Prioritize actionable corrections ('wrong' / 'imprecise' with actualPlace) slightly higher
     if ((entry.verdict === 'wrong' || entry.verdict === 'imprecise') && entry.actualPlace) {
       score += 2;
     }
 
-    // Small recency bonus so latest user feedback stays top-of-mind even for general scans
     const recencyBonus = (idx / Math.max(1, entries.length)) * 0.8;
     return { entry, score: score + recencyBonus };
   });
 
   scored.sort((a, b) => b.score - a.score);
-  return scored.slice(0, limit).map((s) => s.entry);
+  // Strip ownerId & filename so the AI receives strictly anonymized geographic training signals
+  return scored.slice(0, limit).map(({ entry }) => ({
+    id: entry.id,
+    verdict: entry.verdict,
+    predictedPlace: entry.predictedPlace,
+    predictedCountryCode: entry.predictedCountryCode,
+    actualPlace: entry.actualPlace,
+    actualCountryCode: entry.actualCountryCode,
+    actualLat: entry.actualLat,
+    actualLon: entry.actualLon,
+    userNote: entry.userNote,
+    brands: entry.brands,
+    architectureSummary: entry.architectureSummary
+  }));
 }
 
 export function formatTrainingLessonsForPrompt(lessons = []) {
@@ -182,7 +241,7 @@ export function formatTrainingLessonsForPrompt(lessons = []) {
 
   const lines = lessons.map((l, i) => {
     const brandTag = l.brands?.length ? ` [Brands: ${l.brands.join(', ')}]` : '';
-    const noteTag = l.userNote ? ` — User clue: "${l.userNote}"` : '';
+    const noteTag = l.userNote ? ` — Visual clue: "${l.userNote}"` : '';
     const coordTag = (typeof l.actualLat === 'number' && typeof l.actualLon === 'number')
       ? ` (${l.actualLat}, ${l.actualLon})`
       : '';
@@ -193,7 +252,7 @@ export function formatTrainingLessonsForPrompt(lessons = []) {
     if (l.verdict === 'imprecise') {
       return `${i + 1}. [PRECISION FEEDBACK]${brandTag} Area "${l.predictedPlace || 'unknown'}" was right region but too imprecise${l.actualPlace ? `; exact location was "${l.actualPlace}"${coordTag}` : ''}.${noteTag}`;
     }
-    return `${i + 1}. [VERIFIED CORRECT]${brandTag} "${l.predictedPlace || l.actualPlace}" confirmed accurate by user.${noteTag}`;
+    return `${i + 1}. [VERIFIED CORRECT]${brandTag} "${l.predictedPlace || l.actualPlace}" confirmed accurate.${noteTag}`;
   });
 
   return `USER-TRAINED MEMORY & PAST CORRECTIONS (Apply these learned lessons!):\n${lines.join('\n')}`;

@@ -1108,21 +1108,25 @@ test('persists user training feedback, injects lessons into future scans, guaran
     assert.ok(chatRes.webHits.some((w) => w.type === 'osm'), 'Should include live OSM hits');
     assert.ok(chatRes.webHits.some((w) => w.type === 'wikipedia'), 'Should include live Wikipedia hits');
 
-    // 4. HTTP Training API endpoints (POST / GET / DELETE) on isolated store
-    const app = createApp({ trainingStorePath: tempTrainingPath });
+    // 4. HTTP Training API endpoints (POST / GET / DELETE) scoped per uploader on isolated encrypted store
+    const tempTrainDir = path.join(os.tmpdir(), `geoforensics-train-http-${Date.now()}-${Math.random().toString(36).slice(2)}`);
+    const app = createApp({ dataDir: tempTrainDir, trainingStorePath: tempTrainingPath });
     const server = await new Promise((resolve) => {
       const s = app.listen(0, '127.0.0.1', () => resolve(s));
     });
     const baseUrl = `http://127.0.0.1:${server.address().port}`;
+    const ownerHeaders = { 'x-owner-token': 'owner-alpha-token-0123456789abcdef' };
     try {
-      const listRes = await fetch(`${baseUrl}/api/training`);
+      const listRes = await fetch(`${baseUrl}/api/training`, { headers: ownerHeaders });
       assert.equal(listRes.status, 200);
       const listBody = await listRes.json();
-      assert.equal(listBody.total, 3);
+      assert.equal(listBody.encryptedAtRest, true);
+      assert.equal(listBody.total, 0, 'New owner sees 0 personal entries');
+      assert.equal(listBody.aiGlobalTotal, 3, 'AI still benefits from 3 anonymized lessons');
 
       const postRes = await fetch(`${baseUrl}/api/training/feedback`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', ...ownerHeaders },
         body: JSON.stringify({
           verdict: 'correct',
           filename: 'tesco-test.jpg',
@@ -1138,17 +1142,21 @@ test('persists user training feedback, injects lessons into future scans, guaran
       assert.equal(postRes.status, 200);
       const postBody = await postRes.json();
       assert.equal(postBody.ok, true);
-      assert.equal(postBody.stats.total, 4);
+      assert.equal(postBody.stats.total, 1);
+      assert.equal(postBody.stats.aiGlobalTotal, 4);
 
       const delRes = await fetch(`${baseUrl}/api/training/${encodeURIComponent(postBody.entry.id)}`, {
-        method: 'DELETE'
+        method: 'DELETE',
+        headers: ownerHeaders
       });
       assert.equal(delRes.status, 200);
       const delBody = await delRes.json();
       assert.equal(delBody.ok, true);
-      assert.equal(delBody.stats.total, 3);
+      assert.equal(delBody.stats.total, 0);
+      assert.equal(delBody.stats.aiGlobalTotal, 3);
     } finally {
       await new Promise((resolve) => server.close(resolve));
+      await fs.rm(tempTrainDir, { recursive: true, force: true });
     }
 
     // Direct delete check
@@ -1160,7 +1168,7 @@ test('persists user training feedback, injects lessons into future scans, guaran
   }
 });
 
-test('persists everything in Storage Vault (scans, stored photos, chats, searches, training, full backup export & delete)', async () => {
+test('encrypts all photo data at rest (AES-256-GCM) and isolates access strictly to the uploader and anonymized AI training', async () => {
   const tempVaultDir = path.join(os.tmpdir(), `geoforensics-vault-${Date.now()}-${Math.random().toString(36).slice(2)}`);
   const app = createApp({ dataDir: tempVaultDir });
   const server = await new Promise((resolve) => {
@@ -1168,8 +1176,20 @@ test('persists everything in Storage Vault (scans, stored photos, chats, searche
   });
   const baseUrl = `http://127.0.0.1:${server.address().port}`;
 
+  const tokenA = 'uploader-A-secret-session-token-11111111';
+  const tokenB = 'uploader-B-secret-session-token-22222222';
+  const headersA = { 'x-owner-token': tokenA };
+  const headersB = { 'x-owner-token': tokenB };
+
   try {
-    // 1. Upload & analyze a JPEG -> automatically persisted in Storage Vault with stored media file
+    // 0. Verify fresh browser visitor receives HttpOnly gf_owner_token session cookie
+    const initRes = await fetch(`${baseUrl}/api/health`);
+    const setCookie = initRes.headers.get('set-cookie') || '';
+    assert.match(setCookie, /gf_owner_token=/);
+    assert.match(setCookie, /HttpOnly/i);
+    assert.match(setCookie, /SameSite=Lax/i);
+
+    // 1. User A uploads & analyzes a JPEG -> encrypted & saved strictly under User A's key
     const jpegBuf = createJpegWithExif({
       make: 'Apple',
       model: 'iPhone 15 Pro',
@@ -1178,84 +1198,135 @@ test('persists everything in Storage Vault (scans, stored photos, chats, searche
       dateTimeOriginal: '2026:06:15 12:00:00'
     });
     const form = new FormData();
-    form.append('photos', new Blob([jpegBuf], { type: 'image/jpeg' }), 'loughton-test.jpg');
+    form.append('photos', new Blob([jpegBuf], { type: 'image/jpeg' }), 'loughton-private-secret.jpg');
     form.append('visualScan', 'never');
 
-    const analyzeRes = await fetch(`${baseUrl}/api/analyze`, { method: 'POST', body: form });
+    const analyzeRes = await fetch(`${baseUrl}/api/analyze`, { method: 'POST', headers: headersA, body: form });
     assert.equal(analyzeRes.status, 200);
     const analyzeBody = await analyzeRes.json();
     const savedId = analyzeBody.results[0].storageId;
     const mediaUrl = analyzeBody.results[0].mediaUrl;
     assert.ok(savedId, 'Analyze response must include storageId');
+    assert.equal(analyzeBody.results[0].encrypted, true);
     assert.equal(mediaUrl, `/api/storage/media/${savedId}`);
 
-    // 2. Stored image bytes are retrievable from /api/storage/media/:id
-    const mediaRes = await fetch(`${baseUrl}${mediaUrl}`);
-    assert.equal(mediaRes.status, 200);
-    assert.match(mediaRes.headers.get('content-type') || '', /image\/jpeg/);
-    const mediaBytes = Buffer.from(await mediaRes.arrayBuffer());
-    assert.equal(mediaBytes.length, jpegBuf.length);
+    // 2. Verify raw files on disk are genuinely AES-256-GCM encrypted (GFV1 magic, zero plaintext!)
+    const vault = createStorageVault(tempVaultDir);
+    const ownerIdA = await vault.resolveOwnerIdFromToken(tokenA);
+    const encScanDisk = await fs.readFile(path.join(tempVaultDir, 'owners', ownerIdA, 'scans', `${savedId}.enc`));
+    const encMediaDisk = await fs.readFile(path.join(tempVaultDir, 'owners', ownerIdA, 'media', `${savedId}.enc`));
+    const encIndexDisk = await fs.readFile(path.join(tempVaultDir, 'owners', ownerIdA, 'scans-index.enc'));
+    assert.equal(encScanDisk.subarray(0, 4).toString('ascii'), 'GFV1');
+    assert.equal(encMediaDisk.subarray(0, 4).toString('ascii'), 'GFV1');
+    assert.equal(encIndexDisk.subarray(0, 4).toString('ascii'), 'GFV1');
+    assert.equal(encScanDisk.includes(Buffer.from('loughton-private-secret.jpg')), false, 'Filename must NOT appear in plaintext on disk');
+    assert.equal(encIndexDisk.includes(Buffer.from('loughton-private-secret.jpg')), false, 'Index must NOT leak plaintext');
+    assert.equal(encMediaDisk[0] === 0xff && encMediaDisk[1] === 0xd8, false, 'Raw JPEG bytes must be encrypted on disk');
 
-    // 3. Training feedback with storageId links verdict onto saved scan
+    // 3. User A retrieves decrypted photo bytes cleanly (Cache-Control: private, no-store)
+    const mediaResA = await fetch(`${baseUrl}${mediaUrl}`, { headers: headersA });
+    assert.equal(mediaResA.status, 200);
+    assert.match(mediaResA.headers.get('content-type') || '', /image\/jpeg/);
+    assert.match(mediaResA.headers.get('cache-control') || '', /private/i);
+    const mediaBytesA = Buffer.from(await mediaResA.arrayBuffer());
+    assert.equal(mediaBytesA.equals(jpegBuf), true, 'Decrypted media must match original photo byte-for-byte');
+
+    // 4. User A submits training feedback, appends chat turn, and runs a search
     const fbRes = await fetch(`${baseUrl}/api/training/feedback`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...headersA },
       body: JSON.stringify({
-        verdict: 'correct',
+        verdict: 'wrong',
         storageId: savedId,
-        filename: 'loughton-test.jpg',
-        predictedPlace: 'Loughton, Essex',
-        predictedCountryCode: 'GB',
-        predictedLat: 51.6431,
-        predictedLon: 0.0545,
+        filename: 'loughton-private-secret.jpg',
+        predictedPlace: "Sainsbury's Greenwich",
+        actualPlace: "Sainsbury's Loughton, Old Station Road",
+        actualCountryCode: 'GB',
         actualLat: 51.6431,
-        actualLon: 0.0545
+        actualLon: 0.0545,
+        userNote: 'Low brick frontage near Loughton station',
+        brands: ["Sainsbury's"]
       })
     });
     assert.equal(fbRes.status, 200);
+    const fbBody = await fbRes.json();
+    const trainingPath = path.join(tempVaultDir, 'training-memory.enc');
+    const encTrainingDisk = await fs.readFile(trainingPath);
+    assert.equal(encTrainingDisk.subarray(0, 4).toString('ascii'), 'GFV1');
+    assert.equal(encTrainingDisk.includes(Buffer.from('loughton-private-secret.jpg')), false, 'Training store must be encrypted on disk');
 
-    // 4. Append a Light Gemini chat turn directly via vault and confirm persistence across fetches
-    const vault = createStorageVault(tempVaultDir);
     await vault.appendChatTurn(
+      ownerIdA,
       savedId,
       { role: 'user', text: 'Is this Loughton Old Station Road?' },
       { role: 'assistant', text: 'Yes, coordinates match Loughton, Essex.', suggestedLocations: [] }
     );
 
-    // 5. Coordinate search is saved in searches history
-    const coordSearchRes = await fetch(`${baseUrl}/api/search?q=${encodeURIComponent('51.6431, 0.0545')}`);
+    const coordSearchRes = await fetch(`${baseUrl}/api/search?q=${encodeURIComponent('51.6431, 0.0545')}`, { headers: headersA });
     assert.equal(coordSearchRes.status, 200);
 
-    // 6. Inspect full scan record, summary, and full JSON backup export
-    const scanRec = await fetch(`${baseUrl}/api/storage/scans/${encodeURIComponent(savedId)}`).then((r) => r.json());
-    assert.equal(scanRec.id, savedId);
-    assert.equal(scanRec.feedbackVerdict, 'correct');
-    assert.equal(scanRec.chatHistory.length, 2);
+    // 5. STRICT ISOLATION CHECK: User B CANNOT see, fetch, download, export, or delete ANY of User A's data!
+    const summaryB = await fetch(`${baseUrl}/api/storage/summary`, { headers: headersB }).then((r) => r.json());
+    assert.equal(summaryB.encryptedAtRest, true);
+    assert.equal(summaryB.totalScans, 0);
+    assert.equal(summaryB.totalChatMessages, 0);
+    assert.equal(summaryB.totalSearches, 0);
+    assert.equal(summaryB.totalTrainingLessons, 0);
+    assert.equal(summaryB.diskBytes, 0);
 
-    const summary = await fetch(`${baseUrl}/api/storage/summary`).then((r) => r.json());
-    assert.equal(summary.totalScans, 1);
-    assert.equal(summary.totalChatMessages, 2);
-    assert.equal(summary.totalTrainingLessons, 1);
-    assert.equal(summary.totalSearches, 1);
-    assert.ok(summary.diskBytes > 0);
+    const scanResB = await fetch(`${baseUrl}/api/storage/scans/${encodeURIComponent(savedId)}`, { headers: headersB });
+    assert.equal(scanResB.status, 404, 'User B must get 404 for User A scan');
 
-    const backupRes = await fetch(`${baseUrl}/api/storage/export`);
-    assert.equal(backupRes.status, 200);
-    const backup = await backupRes.json();
-    assert.equal(backup.counts.scans, 1);
-    assert.equal(backup.counts.searches, 1);
-    assert.equal(backup.counts.trainingLessons, 1);
-    assert.equal(backup.scans[0].chatHistory.length, 2);
+    const mediaResB = await fetch(`${baseUrl}${mediaUrl}`, { headers: headersB });
+    assert.equal(mediaResB.status, 404, 'User B must get 404 for User A photo');
 
-    // 7. Delete saved scan permanently -> removes scan record AND stored image file
-    const delRes = await fetch(`${baseUrl}/api/storage/scans/${encodeURIComponent(savedId)}`, { method: 'DELETE' });
-    assert.equal(delRes.status, 200);
-    const delBody = await delRes.json();
-    assert.equal(delBody.ok, true);
-    assert.equal(delBody.summary.totalScans, 0);
+    const delScanB = await fetch(`${baseUrl}/api/storage/scans/${encodeURIComponent(savedId)}`, { method: 'DELETE', headers: headersB }).then((r) => r.json());
+    assert.equal(delScanB.ok, false, 'User B must not be able to delete User A scan');
 
-    const goneMedia = await fetch(`${baseUrl}${mediaUrl}`);
-    assert.equal(goneMedia.status, 404);
+    const delTrainB = await fetch(`${baseUrl}/api/training/${encodeURIComponent(fbBody.entry.id)}`, { method: 'DELETE', headers: headersB }).then((r) => r.json());
+    assert.equal(delTrainB.ok, false, 'User B must not be able to delete User A training entry');
+
+    const trainListB = await fetch(`${baseUrl}/api/training`, { headers: headersB }).then((r) => r.json());
+    assert.equal(trainListB.total, 0, 'User B must NOT see User A training entries or filenames');
+    assert.equal(trainListB.entries.length, 0);
+    assert.equal(trainListB.aiGlobalTotal, 1, 'AI still has 1 anonymized training lesson');
+
+    // 6. AI being trained receives ONLY anonymized geographic lesson (NO ownerId, NO filename!)
+    const aiLessons = await retrieveRelevantTrainingMemory({
+      brands: ["Sainsbury's"],
+      countryCode: 'GB'
+    }, 3, trainingPath);
+    assert.equal(aiLessons.length, 1);
+    assert.equal(aiLessons[0].actualPlace, "Sainsbury's Loughton, Old Station Road");
+    assert.equal(aiLessons[0].ownerId, undefined, 'AI prompt data must not include ownerId');
+    assert.equal(aiLessons[0].filename, undefined, 'AI prompt data must not include private filename');
+
+    // 7. User A still sees full scan, chat, summary, backup, and can permanently delete their own scan
+    const scanRecA = await fetch(`${baseUrl}/api/storage/scans/${encodeURIComponent(savedId)}`, { headers: headersA }).then((r) => r.json());
+    assert.equal(scanRecA.id, savedId);
+    assert.equal(scanRecA.feedbackVerdict, 'wrong');
+    assert.equal(scanRecA.chatHistory.length, 2);
+
+    const summaryA = await fetch(`${baseUrl}/api/storage/summary`, { headers: headersA }).then((r) => r.json());
+    assert.equal(summaryA.totalScans, 1);
+    assert.equal(summaryA.totalChatMessages, 2);
+    assert.equal(summaryA.totalTrainingLessons, 1);
+    assert.equal(summaryA.totalSearches, 1);
+    assert.ok(summaryA.diskBytes > 0);
+
+    const backupA = await fetch(`${baseUrl}/api/storage/export`, { headers: headersA }).then((r) => r.json());
+    assert.equal(backupA.counts.scans, 1);
+    assert.equal(backupA.counts.searches, 1);
+    assert.equal(backupA.counts.trainingLessons, 1);
+
+    const delResA = await fetch(`${baseUrl}/api/storage/scans/${encodeURIComponent(savedId)}`, { method: 'DELETE', headers: headersA });
+    assert.equal(delResA.status, 200);
+    const delBodyA = await delResA.json();
+    assert.equal(delBodyA.ok, true);
+    assert.equal(delBodyA.summary.totalScans, 0);
+
+    const goneMediaA = await fetch(`${baseUrl}${mediaUrl}`, { headers: headersA });
+    assert.equal(goneMediaA.status, 404);
   } finally {
     await new Promise((resolve) => server.close(resolve));
     await fs.rm(tempVaultDir, { recursive: true, force: true });

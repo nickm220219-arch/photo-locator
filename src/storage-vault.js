@@ -2,35 +2,32 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import {
+  loadOrCreateMasterKey,
+  deriveOwnerId,
+  deriveScopedKey,
+  encryptBuffer,
+  decryptBuffer,
+  encryptJson,
+  decryptJson
+} from './crypto-vault.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const MAX_SCANS = 300;
-const MAX_SEARCHES = 200;
-const MAX_MEDIA_BYTES = 12 * 1024 * 1024; // Store up to 12 MB per original image cleanly
+const MAX_SCANS_PER_OWNER = 300;
+const MAX_SEARCHES_PER_OWNER = 200;
+const MAX_MEDIA_BYTES = 12 * 1024 * 1024;
 
-const MIME_TO_EXT = {
-  'image/jpeg': '.jpg',
-  'image/jpg': '.jpg',
-  'image/png': '.png',
-  'image/webp': '.webp',
-  'image/avif': '.avif',
-  'image/gif': '.gif',
-  'image/heic': '.heic',
-  'image/heif': '.heif',
-  'image/tiff': '.tiff'
-};
-
-const EXT_TO_MIME = {
-  '.jpg': 'image/jpeg',
-  '.jpeg': 'image/jpeg',
-  '.png': 'image/png',
-  '.webp': 'image/webp',
-  '.avif': 'image/avif',
-  '.gif': 'image/gif',
-  '.heic': 'image/heic',
-  '.heif': 'image/heif',
-  '.tiff': 'image/tiff'
-};
+const ALLOWED_MIME = new Set([
+  'image/jpeg',
+  'image/jpg',
+  'image/png',
+  'image/webp',
+  'image/avif',
+  'image/gif',
+  'image/heic',
+  'image/heif',
+  'image/tiff'
+]);
 
 export function resolveDataDir(customDir = null) {
   return customDir || process.env.DATA_DIR || path.resolve(__dirname, '..', 'data');
@@ -40,27 +37,22 @@ function isValidId(id) {
   return typeof id === 'string' && /^[a-zA-Z0-9_-]{8,80}$/.test(id);
 }
 
+function isValidOwnerId(ownerId) {
+  return typeof ownerId === 'string' && /^[a-f0-9]{16,64}$/i.test(ownerId);
+}
+
 function newId() {
   return crypto.randomUUID ? crypto.randomUUID() : `${Date.now()}-${crypto.randomBytes(6).toString('hex')}`;
 }
 
-async function readJsonSafe(filePath, fallback) {
-  try {
-    const raw = await fs.readFile(filePath, 'utf8');
-    return JSON.parse(raw);
-  } catch {
-    return fallback;
-  }
-}
-
-async function writeJsonAtomic(filePath, value) {
+async function writeBufferAtomic(filePath, buf) {
   await fs.mkdir(path.dirname(filePath), { recursive: true });
   const tmp = `${filePath}.${process.pid}.${Math.random().toString(36).slice(2, 7)}.tmp`;
-  await fs.writeFile(tmp, JSON.stringify(value, null, 2), 'utf8');
+  await fs.writeFile(tmp, buf, { mode: 0o600 });
   await fs.rename(tmp, filePath);
 }
 
-function buildScanIndexEntry(id, record, mediaFile = null, mediaMimeType = null, mediaBytes = 0) {
+function buildScanIndexEntry(id, record, hasEncryptedMedia = false, mediaMimeType = null, mediaBytes = 0) {
   const data = record.data || {};
   const topCand = data.vision?.candidates?.[0] || null;
   const coords = data.coordinates || (topCand && typeof topCand.lat === 'number' && typeof topCand.lon === 'number'
@@ -76,6 +68,7 @@ function buildScanIndexEntry(id, record, mediaFile = null, mediaMimeType = null,
     : (topCand?.generalArea || [topCand?.city, topCand?.country].filter(Boolean).join(', ') || '');
 
   const brands = (data.vision?.matchedBrands || []).map((b) => b.name).filter(Boolean).slice(0, 8);
+  const mediaAvailable = Boolean(hasEncryptedMedia || record.hasEncryptedMedia);
 
   return {
     id,
@@ -97,144 +90,192 @@ function buildScanIndexEntry(id, record, mediaFile = null, mediaMimeType = null,
     brands,
     verdict: record.feedbackVerdict || null,
     chatCount: Array.isArray(record.chatHistory) ? record.chatHistory.length : 0,
-    mediaFile: mediaFile || record.mediaFile || null,
+    hasEncryptedMedia: mediaAvailable,
     mediaMimeType: mediaMimeType || record.mediaMimeType || null,
     mediaBytes: mediaBytes || record.mediaBytes || 0,
-    mediaUrl: (mediaFile || record.mediaFile) ? `/api/storage/media/${id}` : null
+    mediaUrl: mediaAvailable ? `/api/storage/media/${id}` : null
   };
 }
 
 /**
- * Persistent Storage Vault for EVERYTHING in GeoForensics Studio:
- *  - Every analyzed photo/video report (EXIF, astronomy, AI vision, candidates, web research)
- *  - Stored photo/keyframe preview files for instant reload & follow-up Light Gemini visual chat
- *  - Every Light Gemini Research Chat thread
- *  - Every manual address / coordinate / postcode search
- *  - Unified with Training Memory inside DATA_DIR (local ./data or Railway persistent volume /app/data)
+ * Encrypted, Per-Owner Private Storage Vault (AES-256-GCM at rest).
+ * Every user's uploaded photos, forensic reports, chat threads, and searches are:
+ *   1. Strictly partitioned inside owners/<ownerId>/ (derived via HMAC from their HttpOnly session cookie)
+ *   2. Encrypted with a unique HKDF-derived per-owner AES-256-GCM key + record-bound AAD
+ *   3. Accessible ONLY to the person who uploaded them (other visitors get 404 & cannot decrypt)
  */
 export function createStorageVault(customDir = null) {
   const dataDir = resolveDataDir(customDir);
-  const scansDir = path.join(dataDir, 'scans');
-  const mediaDir = path.join(dataDir, 'media');
-  const scansIndexPath = path.join(dataDir, 'scans-index.json');
-  const searchesPath = path.join(dataDir, 'searches.json');
+  const ownersRoot = path.join(dataDir, 'owners');
 
-  // Lightweight serialize queue to avoid concurrent index write races
-  let writeChain = Promise.resolve();
-  const enqueue = (fn) => {
-    const next = writeChain.then(fn, fn);
-    writeChain = next.catch(() => {});
+  let masterKeyPromise = null;
+  function getMasterKey() {
+    if (!masterKeyPromise) {
+      masterKeyPromise = loadOrCreateMasterKey(dataDir);
+    }
+    return masterKeyPromise;
+  }
+
+  // Per-owner write serialization to avoid concurrent encrypted index updates
+  const ownerChains = new Map();
+  const enqueueOwner = (ownerId, fn) => {
+    const prev = ownerChains.get(ownerId) || Promise.resolve();
+    const next = prev.then(fn, fn);
+    ownerChains.set(ownerId, next.catch(() => {}));
     return next;
   };
 
-  async function ensureDirs() {
-    await fs.mkdir(scansDir, { recursive: true });
-    await fs.mkdir(mediaDir, { recursive: true });
+  async function resolveOwnerIdFromToken(rawToken) {
+    const masterKey = await getMasterKey();
+    return deriveOwnerId(masterKey, rawToken);
   }
 
-  async function loadIndex() {
-    const list = await readJsonSafe(scansIndexPath, []);
+  async function getOwnerKey(ownerId) {
+    if (!isValidOwnerId(ownerId)) {
+      throw new Error('Invalid owner identity');
+    }
+    const masterKey = await getMasterKey();
+    return deriveScopedKey(masterKey, `owner:${ownerId}`);
+  }
+
+  function ownerPaths(ownerId) {
+    if (!isValidOwnerId(ownerId)) throw new Error('Invalid owner identity');
+    const base = path.join(ownersRoot, ownerId);
+    return {
+      base,
+      scansDir: path.join(base, 'scans'),
+      mediaDir: path.join(base, 'media'),
+      scansIndexPath: path.join(base, 'scans-index.enc'),
+      searchesPath: path.join(base, 'searches.enc')
+    };
+  }
+
+  async function readEncryptedJson(filePath, key, aad, fallback) {
+    try {
+      const raw = await fs.readFile(filePath);
+      return decryptJson(raw, key, aad);
+    } catch {
+      return fallback;
+    }
+  }
+
+  async function loadOwnerIndex(ownerId, key) {
+    const p = ownerPaths(ownerId);
+    const list = await readEncryptedJson(p.scansIndexPath, key, `${ownerId}:scans-index`, []);
     return Array.isArray(list) ? list : [];
   }
 
-  async function saveScan({ data, imageBuffer = null, imageMimeType = 'image/jpeg', chatHistory = [], feedbackVerdict = null } = {}) {
-    return enqueue(async () => {
-      await ensureDirs();
+  async function saveScan(ownerId, { data, imageBuffer = null, imageMimeType = 'image/jpeg', chatHistory = [], feedbackVerdict = null } = {}) {
+    return enqueueOwner(ownerId, async () => {
+      const key = await getOwnerKey(ownerId);
+      const p = ownerPaths(ownerId);
+      await fs.mkdir(p.scansDir, { recursive: true });
+      await fs.mkdir(p.mediaDir, { recursive: true });
+
       const id = newId();
       const now = new Date().toISOString();
 
-      let mediaFile = null;
+      let hasEncryptedMedia = false;
       let mediaMimeType = null;
       let mediaBytes = 0;
 
       if (Buffer.isBuffer(imageBuffer) && imageBuffer.length > 0 && imageBuffer.length <= MAX_MEDIA_BYTES) {
         const cleanMime = String(imageMimeType || 'image/jpeg').toLowerCase().split(';')[0].trim();
-        const ext = MIME_TO_EXT[cleanMime] || '.jpg';
-        mediaFile = `${id}${ext}`;
-        mediaMimeType = EXT_TO_MIME[ext] || 'image/jpeg';
+        mediaMimeType = ALLOWED_MIME.has(cleanMime) ? (cleanMime === 'image/jpg' ? 'image/jpeg' : cleanMime) : 'image/jpeg';
         mediaBytes = imageBuffer.length;
         try {
-          await fs.writeFile(path.join(mediaDir, mediaFile), imageBuffer);
+          const encMedia = encryptBuffer(imageBuffer, key, `${ownerId}:media:${id}`);
+          await writeBufferAtomic(path.join(p.mediaDir, `${id}.enc`), encMedia);
+          hasEncryptedMedia = true;
         } catch {
-          mediaFile = null;
+          hasEncryptedMedia = false;
           mediaBytes = 0;
         }
       }
 
-      // Avoid duplicating giant base64 thumbnail inside JSON when we already saved the crisp media file
       const sanitizedData = {
         ...(data || {}),
         storageId: id,
-        mediaUrl: mediaFile ? `/api/storage/media/${id}` : (data?.mediaUrl || null)
+        mediaUrl: hasEncryptedMedia ? `/api/storage/media/${id}` : (data?.mediaUrl || null),
+        encrypted: true
       };
 
       const record = {
         id,
+        ownerId,
+        encrypted: true,
+        cipher: 'aes-256-gcm',
         createdAt: now,
         updatedAt: now,
-        mediaFile,
+        hasEncryptedMedia,
         mediaMimeType,
         mediaBytes,
-        mediaUrl: mediaFile ? `/api/storage/media/${id}` : null,
+        mediaUrl: hasEncryptedMedia ? `/api/storage/media/${id}` : null,
         feedbackVerdict,
         chatHistory: Array.isArray(chatHistory) ? chatHistory : [],
         data: sanitizedData
       };
 
-      await writeJsonAtomic(path.join(scansDir, `${id}.json`), record);
+      const encRecord = encryptJson(record, key, `${ownerId}:scan:${id}`);
+      await writeBufferAtomic(path.join(p.scansDir, `${id}.enc`), encRecord);
 
-      const index = await loadIndex();
-      const summary = buildScanIndexEntry(id, record, mediaFile, mediaMimeType, mediaBytes);
+      const index = await loadOwnerIndex(ownerId, key);
+      const summary = buildScanIndexEntry(id, record, hasEncryptedMedia, mediaMimeType, mediaBytes);
       index.unshift(summary);
 
-      // Trim oldest scans beyond MAX_SCANS cleanly
-      if (index.length > MAX_SCANS) {
-        const evicted = index.splice(MAX_SCANS);
+      if (index.length > MAX_SCANS_PER_OWNER) {
+        const evicted = index.splice(MAX_SCANS_PER_OWNER);
         for (const old of evicted) {
-          await fs.rm(path.join(scansDir, `${old.id}.json`), { force: true }).catch(() => {});
-          if (old.mediaFile) {
-            await fs.rm(path.join(mediaDir, old.mediaFile), { force: true }).catch(() => {});
-          }
+          await fs.rm(path.join(p.scansDir, `${old.id}.enc`), { force: true }).catch(() => {});
+          await fs.rm(path.join(p.mediaDir, `${old.id}.enc`), { force: true }).catch(() => {});
         }
       }
 
-      await writeJsonAtomic(scansIndexPath, index);
+      await writeBufferAtomic(p.scansIndexPath, encryptJson(index, key, `${ownerId}:scans-index`));
       return { id, summary, record };
     });
   }
 
-  async function getScan(id) {
-    if (!isValidId(id)) return null;
-    const record = await readJsonSafe(path.join(scansDir, `${id}.json`), null);
-    return record;
+  async function getScan(ownerId, id) {
+    if (!isValidOwnerId(ownerId) || !isValidId(id)) return null;
+    const key = await getOwnerKey(ownerId);
+    const p = ownerPaths(ownerId);
+    const rec = await readEncryptedJson(path.join(p.scansDir, `${id}.enc`), key, `${ownerId}:scan:${id}`, null);
+    if (!rec || rec.ownerId !== ownerId) return null;
+    return rec;
   }
 
-  async function updateScan(id, updater) {
-    if (!isValidId(id)) return null;
-    return enqueue(async () => {
-      const filePath = path.join(scansDir, `${id}.json`);
-      const existing = await readJsonSafe(filePath, null);
-      if (!existing) return null;
+  async function updateScan(ownerId, id, updater) {
+    if (!isValidOwnerId(ownerId) || !isValidId(id)) return null;
+    return enqueueOwner(ownerId, async () => {
+      const key = await getOwnerKey(ownerId);
+      const p = ownerPaths(ownerId);
+      const filePath = path.join(p.scansDir, `${id}.enc`);
+      const existing = await readEncryptedJson(filePath, key, `${ownerId}:scan:${id}`, null);
+      if (!existing || existing.ownerId !== ownerId) return null;
 
       const updated = typeof updater === 'function' ? updater(existing) : { ...existing, ...updater };
       updated.id = id;
+      updated.ownerId = ownerId;
+      updated.encrypted = true;
+      updated.cipher = 'aes-256-gcm';
       updated.updatedAt = new Date().toISOString();
 
-      await writeJsonAtomic(filePath, updated);
+      await writeBufferAtomic(filePath, encryptJson(updated, key, `${ownerId}:scan:${id}`));
 
-      const index = await loadIndex();
-      const newSummary = buildScanIndexEntry(id, updated, updated.mediaFile, updated.mediaMimeType, updated.mediaBytes);
+      const index = await loadOwnerIndex(ownerId, key);
+      const newSummary = buildScanIndexEntry(id, updated, updated.hasEncryptedMedia, updated.mediaMimeType, updated.mediaBytes);
       const pos = index.findIndex((x) => x.id === id);
       if (pos >= 0) index[pos] = newSummary;
       else index.unshift(newSummary);
-      await writeJsonAtomic(scansIndexPath, index);
+      await writeBufferAtomic(p.scansIndexPath, encryptJson(index, key, `${ownerId}:scans-index`));
 
       return updated;
     });
   }
 
-  async function appendChatTurn(id, userTurn, assistantTurn) {
-    return updateScan(id, (existing) => {
+  async function appendChatTurn(ownerId, id, userTurn, assistantTurn) {
+    return updateScan(ownerId, id, (existing) => {
       const history = Array.isArray(existing.chatHistory) ? [...existing.chatHistory] : [];
       if (userTurn) history.push({ ...userTurn, createdAt: new Date().toISOString() });
       if (assistantTurn) history.push({ ...assistantTurn, createdAt: new Date().toISOString() });
@@ -245,27 +286,29 @@ export function createStorageVault(customDir = null) {
     });
   }
 
-  async function getScanMedia(id) {
-    if (!isValidId(id)) return null;
-    const record = await getScan(id);
-    if (!record?.mediaFile) return null;
-    const safeBase = path.basename(record.mediaFile);
-    const fullPath = path.join(mediaDir, safeBase);
+  async function getScanMedia(ownerId, id) {
+    if (!isValidOwnerId(ownerId) || !isValidId(id)) return null;
+    const record = await getScan(ownerId, id);
+    if (!record?.hasEncryptedMedia) return null;
+    const key = await getOwnerKey(ownerId);
+    const p = ownerPaths(ownerId);
     try {
-      const buffer = await fs.readFile(fullPath);
-      const ext = path.extname(safeBase).toLowerCase();
+      const encBuf = await fs.readFile(path.join(p.mediaDir, `${id}.enc`));
+      const plainBuf = decryptBuffer(encBuf, key, `${ownerId}:media:${id}`);
       return {
-        buffer,
-        mimeType: record.mediaMimeType || EXT_TO_MIME[ext] || 'image/jpeg',
-        filename: record.data?.filename || safeBase
+        buffer: plainBuf,
+        mimeType: record.mediaMimeType || 'image/jpeg',
+        filename: record.data?.filename || `${id}.jpg`
       };
     } catch {
       return null;
     }
   }
 
-  async function listScans({ query = '', limit = 100 } = {}) {
-    const index = await loadIndex();
+  async function listScans(ownerId, { query = '', limit = 100 } = {}) {
+    if (!isValidOwnerId(ownerId)) return [];
+    const key = await getOwnerKey(ownerId);
+    const index = await loadOwnerIndex(ownerId, key);
     const q = String(query || '').trim().toLowerCase();
     const filtered = q
       ? index.filter((item) => {
@@ -284,47 +327,49 @@ export function createStorageVault(customDir = null) {
     return filtered.slice(0, Math.max(1, Math.min(300, Number(limit) || 100)));
   }
 
-  async function deleteScan(id) {
-    if (!isValidId(id)) return { deleted: false };
-    return enqueue(async () => {
-      const index = await loadIndex();
-      const target = index.find((x) => x.id === id);
+  async function deleteScan(ownerId, id) {
+    if (!isValidOwnerId(ownerId) || !isValidId(id)) return { deleted: false };
+    return enqueueOwner(ownerId, async () => {
+      const key = await getOwnerKey(ownerId);
+      const p = ownerPaths(ownerId);
+      const index = await loadOwnerIndex(ownerId, key);
       const next = index.filter((x) => x.id !== id);
       const existed = next.length !== index.length;
 
-      await fs.rm(path.join(scansDir, `${id}.json`), { force: true }).catch(() => {});
-      if (target?.mediaFile) {
-        await fs.rm(path.join(mediaDir, path.basename(target.mediaFile)), { force: true }).catch(() => {});
-      }
+      await fs.rm(path.join(p.scansDir, `${id}.enc`), { force: true }).catch(() => {});
+      await fs.rm(path.join(p.mediaDir, `${id}.enc`), { force: true }).catch(() => {});
       if (existed) {
-        await writeJsonAtomic(scansIndexPath, next);
+        await writeBufferAtomic(p.scansIndexPath, encryptJson(next, key, `${ownerId}:scans-index`));
       }
       return { deleted: existed, remaining: next.length };
     });
   }
 
-  async function clearScans(includeSearches = false) {
-    return enqueue(async () => {
-      const index = await loadIndex();
+  async function clearScans(ownerId, includeSearches = false) {
+    if (!isValidOwnerId(ownerId)) return { cleared: 0 };
+    return enqueueOwner(ownerId, async () => {
+      const key = await getOwnerKey(ownerId);
+      const p = ownerPaths(ownerId);
+      const index = await loadOwnerIndex(ownerId, key);
       for (const item of index) {
-        await fs.rm(path.join(scansDir, `${item.id}.json`), { force: true }).catch(() => {});
-        if (item.mediaFile) {
-          await fs.rm(path.join(mediaDir, path.basename(item.mediaFile)), { force: true }).catch(() => {});
-        }
+        await fs.rm(path.join(p.scansDir, `${item.id}.enc`), { force: true }).catch(() => {});
+        await fs.rm(path.join(p.mediaDir, `${item.id}.enc`), { force: true }).catch(() => {});
       }
-      await writeJsonAtomic(scansIndexPath, []);
+      await writeBufferAtomic(p.scansIndexPath, encryptJson([], key, `${ownerId}:scans-index`));
       if (includeSearches) {
-        await writeJsonAtomic(searchesPath, []);
+        await writeBufferAtomic(p.searchesPath, encryptJson([], key, `${ownerId}:searches`));
       }
       return { cleared: index.length };
     });
   }
 
-  async function saveSearch({ query, mode = 'search', topResult = null } = {}) {
+  async function saveSearch(ownerId, { query, mode = 'search', topResult = null } = {}) {
     const cleanQ = String(query || '').trim();
-    if (!cleanQ) return null;
-    return enqueue(async () => {
-      const list = await readJsonSafe(searchesPath, []);
+    if (!cleanQ || !isValidOwnerId(ownerId)) return null;
+    return enqueueOwner(ownerId, async () => {
+      const key = await getOwnerKey(ownerId);
+      const p = ownerPaths(ownerId);
+      const list = await readEncryptedJson(p.searchesPath, key, `${ownerId}:searches`, []);
       const arr = Array.isArray(list) ? list : [];
       const entry = {
         id: newId(),
@@ -337,30 +382,36 @@ export function createStorageVault(customDir = null) {
         countryCode: topResult?.countryCode || null,
         flag: topResult?.flag || null
       };
-      // Deduplicate consecutive identical search
       if (arr[0] && arr[0].query.toLowerCase() === entry.query.toLowerCase()) {
         arr[0] = entry;
       } else {
         arr.unshift(entry);
       }
-      await writeJsonAtomic(searchesPath, arr.slice(0, MAX_SEARCHES));
+      await writeBufferAtomic(p.searchesPath, encryptJson(arr.slice(0, MAX_SEARCHES_PER_OWNER), key, `${ownerId}:searches`));
       return entry;
     });
   }
 
-  async function listSearches(limit = 50) {
-    const list = await readJsonSafe(searchesPath, []);
+  async function listSearches(ownerId, limit = 50) {
+    if (!isValidOwnerId(ownerId)) return [];
+    const key = await getOwnerKey(ownerId);
+    const p = ownerPaths(ownerId);
+    const list = await readEncryptedJson(p.searchesPath, key, `${ownerId}:searches`, []);
     return (Array.isArray(list) ? list : []).slice(0, Math.max(1, Math.min(200, Number(limit) || 50)));
   }
 
-  async function deleteSearch(id) {
-    if (!isValidId(id)) return { deleted: false };
-    return enqueue(async () => {
-      const list = await readJsonSafe(searchesPath, []);
+  async function deleteSearch(ownerId, id) {
+    if (!isValidOwnerId(ownerId) || !isValidId(id)) return { deleted: false };
+    return enqueueOwner(ownerId, async () => {
+      const key = await getOwnerKey(ownerId);
+      const p = ownerPaths(ownerId);
+      const list = await readEncryptedJson(p.searchesPath, key, `${ownerId}:searches`, []);
       const arr = Array.isArray(list) ? list : [];
       const next = arr.filter((s) => s.id !== id);
       const deleted = next.length !== arr.length;
-      if (deleted) await writeJsonAtomic(searchesPath, next);
+      if (deleted) {
+        await writeBufferAtomic(p.searchesPath, encryptJson(next, key, `${ownerId}:searches`));
+      }
       return { deleted, remaining: next.length };
     });
   }
@@ -370,25 +421,44 @@ export function createStorageVault(customDir = null) {
     try {
       const entries = await fs.readdir(dirPath, { withFileTypes: true });
       for (const e of entries) {
-        const p = path.join(dirPath, e.name);
+        const full = path.join(dirPath, e.name);
         if (e.isDirectory()) {
-          total += await computeDiskBytes(p);
+          total += await computeDiskBytes(full);
         } else if (e.isFile()) {
-          const st = await fs.stat(p).catch(() => null);
+          const st = await fs.stat(full).catch(() => null);
           if (st) total += st.size;
         }
       }
     } catch {
-      // Directory may not exist yet
+      // Directory not created yet for this owner
     }
     return total;
   }
 
-  async function getSummary(trainingStats = null) {
+  async function getSummary(ownerId, trainingStats = null) {
+    if (!isValidOwnerId(ownerId)) {
+      return {
+        storageReady: true,
+        encryptedAtRest: true,
+        cipher: 'AES-256-GCM',
+        scope: 'private_uploader_only',
+        persistentVolume: Boolean(process.env.RAILWAY_VOLUME_MOUNT_PATH || process.env.DATA_DIR),
+        totalScans: 0,
+        locatedScans: 0,
+        totalChatMessages: 0,
+        totalSearches: 0,
+        totalTrainingLessons: 0,
+        diskBytes: 0,
+        recentScans: [],
+        recentSearches: []
+      };
+    }
+    const key = await getOwnerKey(ownerId);
+    const p = ownerPaths(ownerId);
     const [scans, searches, diskBytes] = await Promise.all([
-      loadIndex(),
-      listSearches(50),
-      computeDiskBytes(dataDir)
+      loadOwnerIndex(ownerId, key),
+      listSearches(ownerId, 50),
+      computeDiskBytes(p.base)
     ]);
 
     const totalChats = scans.reduce((acc, s) => acc + (s.chatCount || 0), 0);
@@ -396,28 +466,41 @@ export function createStorageVault(customDir = null) {
 
     return {
       storageReady: true,
+      encryptedAtRest: true,
+      cipher: 'AES-256-GCM',
+      scope: 'private_uploader_only',
       persistentVolume: Boolean(process.env.RAILWAY_VOLUME_MOUNT_PATH || process.env.DATA_DIR),
       totalScans: scans.length,
       locatedScans,
       totalChatMessages: totalChats,
       totalSearches: searches.length,
       totalTrainingLessons: trainingStats?.total ?? 0,
+      aiGlobalTrainingLessons: trainingStats?.aiGlobalTotal ?? trainingStats?.total ?? 0,
       diskBytes,
       recentScans: scans.slice(0, 60),
       recentSearches: searches.slice(0, 30)
     };
   }
 
-  async function exportAll(trainingStats = null) {
-    const [index, searches] = await Promise.all([loadIndex(), listSearches(MAX_SEARCHES)]);
+  async function exportAll(ownerId, trainingStats = null) {
+    if (!isValidOwnerId(ownerId)) return null;
+    const key = await getOwnerKey(ownerId);
+    const [index, searches] = await Promise.all([
+      loadOwnerIndex(ownerId, key),
+      listSearches(ownerId, MAX_SEARCHES_PER_OWNER)
+    ]);
     const fullScans = [];
     for (const item of index) {
-      const rec = await getScan(item.id);
-      if (rec) fullScans.push(rec);
+      const rec = await getScan(ownerId, item.id);
+      if (rec) {
+        const { ownerId: _omitOwner, ...publicRec } = rec;
+        fullScans.push(publicRec);
+      }
     }
     return {
       exportedAt: new Date().toISOString(),
-      version: 'geoforensics-vault-v1',
+      version: 'geoforensics-private-vault-v2',
+      encryptionAtRest: 'AES-256-GCM (per-uploader isolated key)',
       counts: {
         scans: fullScans.length,
         searches: searches.length,
@@ -431,6 +514,7 @@ export function createStorageVault(customDir = null) {
 
   return {
     dataDir,
+    resolveOwnerIdFromToken,
     saveScan,
     getScan,
     updateScan,

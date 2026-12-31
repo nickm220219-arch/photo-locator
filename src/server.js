@@ -32,6 +32,12 @@ import {
 } from './training-store.js';
 import { createStorageVault } from './storage-vault.js';
 import {
+  OWNER_COOKIE_NAME,
+  parseCookies,
+  generateOwnerToken,
+  isValidOwnerToken
+} from './crypto-vault.js';
+import {
   isLoopbackIp,
   securityHeadersMiddleware,
   createRateLimiter,
@@ -123,6 +129,41 @@ export function createApp(options = {}) {
   app.set('trust proxy', 1);
   app.use(securityHeadersMiddleware);
   app.use(express.json({ limit: '2mb' }));
+  const vault = createStorageVault(options.dataDir || null);
+  const trainingStorePath = options.trainingStorePath
+    || (options.dataDir ? path.join(options.dataDir, 'training-memory.enc') : null);
+
+  // Per-browser cryptographic owner session (HttpOnly cookie + optional x-owner-token for API clients).
+  // Runs before static & API routes so initial page load establishes ONE consistent owner cookie.
+  app.use(async (req, res, next) => {
+    try {
+      const cookies = parseCookies(req.headers.cookie);
+      const headerToken = String(req.get('x-owner-token') || '').trim();
+      let token = isValidOwnerToken(headerToken)
+        ? headerToken
+        : (isValidOwnerToken(cookies[OWNER_COOKIE_NAME]) ? cookies[OWNER_COOKIE_NAME] : null);
+
+      if (!token) {
+        token = generateOwnerToken();
+        const isHttps = req.secure || req.get('x-forwarded-proto') === 'https';
+        const parts = [
+          `${OWNER_COOKIE_NAME}=${encodeURIComponent(token)}`,
+          'Path=/',
+          'HttpOnly',
+          'SameSite=Lax',
+          'Max-Age=31536000'
+        ];
+        if (isHttps) parts.push('Secure');
+        res.append('Set-Cookie', parts.join('; '));
+      }
+
+      req.ownerId = await vault.resolveOwnerIdFromToken(token);
+      next();
+    } catch (err) {
+      next(err);
+    }
+  });
+
   app.use(express.static(PUBLIC_DIR));
 
   const apiLimiter = createRateLimiter({
@@ -149,10 +190,6 @@ export function createApp(options = {}) {
       files: 80
     }
   });
-
-  const vault = createStorageVault(options.dataDir || null);
-  const trainingStorePath = options.trainingStorePath
-    || (options.dataDir ? path.join(options.dataDir, 'training-memory.json') : null);
 
   app.get('/api/health', (_req, res) => {
     res.json({
@@ -189,8 +226,8 @@ export function createApp(options = {}) {
     }
   });
 
-  app.get('/api/training', async (_req, res) => {
-    const stats = await getTrainingStats(trainingStorePath);
+  app.get('/api/training', async (req, res) => {
+    const stats = await getTrainingStats(trainingStorePath, req.ownerId);
     res.json(stats);
   });
 
@@ -219,18 +256,19 @@ export function createApp(options = {}) {
 
       const entry = await addTrainingFeedback({
         ...body,
+        ownerId: req.ownerId,
         actualLat,
         actualLon,
         actualCountry,
         actualCountryCode
       }, trainingStorePath);
       if (body.storageId) {
-        await vault.updateScan(String(body.storageId), (existing) => ({
+        await vault.updateScan(req.ownerId, String(body.storageId), (existing) => ({
           ...existing,
           feedbackVerdict: body.verdict
         })).catch(() => {});
       }
-      const stats = await getTrainingStats(trainingStorePath);
+      const stats = await getTrainingStats(trainingStorePath, req.ownerId);
       res.json({ ok: true, entry, stats });
     } catch (err) {
       res.status(400).json({ error: err?.message || 'Could not save training feedback' });
@@ -238,69 +276,72 @@ export function createApp(options = {}) {
   });
 
   app.delete('/api/training/:id', async (req, res) => {
-    const result = await deleteTrainingEntry(req.params.id, trainingStorePath);
-    const stats = await getTrainingStats(trainingStorePath);
+    const result = await deleteTrainingEntry(req.params.id, trainingStorePath, req.ownerId);
+    const stats = await getTrainingStats(trainingStorePath, req.ownerId);
     res.json({ ok: result.deleted, stats });
   });
 
-  // Persistent Storage Vault endpoints (scans, images, chats, searches, full backup export)
-  app.get('/api/storage/summary', async (_req, res) => {
-    const trainingStats = await getTrainingStats(trainingStorePath);
-    const summary = await vault.getSummary(trainingStats);
+  // Encrypted Private Storage Vault endpoints (strictly scoped to req.ownerId!)
+  app.get('/api/storage/summary', async (req, res) => {
+    const trainingStats = await getTrainingStats(trainingStorePath, req.ownerId);
+    const summary = await vault.getSummary(req.ownerId, trainingStats);
     res.json(summary);
   });
 
   app.get('/api/storage/scans', async (req, res) => {
     const query = typeof req.query.q === 'string' ? req.query.q : '';
     const limit = Number(req.query.limit) || 100;
-    const scans = await vault.listScans({ query, limit });
+    const scans = await vault.listScans(req.ownerId, { query, limit });
     res.json({ count: scans.length, scans });
   });
 
   app.get('/api/storage/scans/:id', async (req, res) => {
-    const record = await vault.getScan(req.params.id);
+    const record = await vault.getScan(req.ownerId, req.params.id);
     if (!record) return res.status(404).json({ error: 'Saved scan not found.' });
-    res.json(record);
+    const { ownerId: _omitOwner, ...publicRec } = record;
+    res.json(publicRec);
   });
 
   app.get('/api/storage/media/:id', async (req, res) => {
-    const media = await vault.getScanMedia(req.params.id);
+    const media = await vault.getScanMedia(req.ownerId, req.params.id);
     if (!media) return res.status(404).json({ error: 'Stored media not found.' });
     res.setHeader('Content-Type', media.mimeType);
-    res.setHeader('Cache-Control', 'public, max-age=86400');
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.setHeader('Vary', 'Cookie');
     res.send(media.buffer);
   });
 
   app.delete('/api/storage/scans/:id', async (req, res) => {
-    const result = await vault.deleteScan(req.params.id);
-    const trainingStats = await getTrainingStats(trainingStorePath);
-    const summary = await vault.getSummary(trainingStats);
+    const result = await vault.deleteScan(req.ownerId, req.params.id);
+    const trainingStats = await getTrainingStats(trainingStorePath, req.ownerId);
+    const summary = await vault.getSummary(req.ownerId, trainingStats);
     res.json({ ok: result.deleted, summary });
   });
 
   app.delete('/api/storage/scans', async (req, res) => {
     const includeSearches = req.query.scope === 'all';
-    const result = await vault.clearScans(includeSearches);
-    const trainingStats = await getTrainingStats(trainingStorePath);
-    const summary = await vault.getSummary(trainingStats);
+    const result = await vault.clearScans(req.ownerId, includeSearches);
+    const trainingStats = await getTrainingStats(trainingStorePath, req.ownerId);
+    const summary = await vault.getSummary(req.ownerId, trainingStats);
     res.json({ ok: true, ...result, summary });
   });
 
   app.get('/api/storage/searches', async (req, res) => {
-    const searches = await vault.listSearches(Number(req.query.limit) || 50);
+    const searches = await vault.listSearches(req.ownerId, Number(req.query.limit) || 50);
     res.json({ count: searches.length, searches });
   });
 
   app.delete('/api/storage/searches/:id', async (req, res) => {
-    const result = await vault.deleteSearch(req.params.id);
+    const result = await vault.deleteSearch(req.ownerId, req.params.id);
     res.json({ ok: result.deleted, remaining: result.remaining });
   });
 
-  app.get('/api/storage/export', async (_req, res) => {
-    const trainingStats = await getTrainingStats(trainingStorePath);
-    const bundle = await vault.exportAll(trainingStats);
+  app.get('/api/storage/export', async (req, res) => {
+    const trainingStats = await getTrainingStats(trainingStorePath, req.ownerId);
+    const bundle = await vault.exportAll(req.ownerId, trainingStats);
     res.setHeader('Content-Type', 'application/json; charset=utf-8');
-    res.setHeader('Content-Disposition', 'attachment; filename="geoforensics-full-backup.json"');
+    res.setHeader('Cache-Control', 'private, no-store');
+    res.setHeader('Content-Disposition', 'attachment; filename="geoforensics-private-backup.json"');
     res.send(JSON.stringify(bundle, null, 2));
   });
 
@@ -318,16 +359,16 @@ export function createApp(options = {}) {
         ? { buffer: req.file.buffer, mimeType: req.file.mimetype || 'image/jpeg' }
         : null;
 
-      // If chatting on a restored scan from storage, automatically reload its stored photo & analysis!
+      // Only decrypt & reload the stored photo if it belongs to THIS uploader (req.ownerId)!
       if (storageId) {
         if (!photoImage) {
-          const storedMedia = await vault.getScanMedia(storageId);
+          const storedMedia = await vault.getScanMedia(req.ownerId, storageId);
           if (storedMedia) {
             photoImage = { buffer: storedMedia.buffer, mimeType: storedMedia.mimeType };
           }
         }
         if (!photoAnalysis || Object.keys(photoAnalysis).length === 0) {
-          const saved = await vault.getScan(storageId);
+          const saved = await vault.getScan(req.ownerId, storageId);
           if (saved?.data?.vision) photoAnalysis = saved.data.vision;
         }
       }
@@ -344,9 +385,10 @@ export function createApp(options = {}) {
         trainingStorePath
       });
 
-      // Persist the conversation turn permanently into the scan's storage record
+      // Persist the conversation turn encrypted inside this uploader's scan record
       if (storageId) {
         await vault.appendChatTurn(
+          req.ownerId,
           storageId,
           { role: 'user', text: message },
           {
@@ -428,7 +470,7 @@ export function createApp(options = {}) {
         ? { buffer: primary.buffer, mimeType: primary.mimetype || 'image/jpeg' }
         : null;
       if (!primaryImage && storageId) {
-        const storedMedia = await vault.getScanMedia(storageId);
+        const storedMedia = await vault.getScanMedia(req.ownerId, storageId);
         if (storedMedia) {
           primaryImage = { buffer: storedMedia.buffer, mimeType: storedMedia.mimeType };
         }
@@ -459,7 +501,7 @@ export function createApp(options = {}) {
       }
 
       if (storageId) {
-        await vault.updateScan(storageId, (existing) => {
+        await vault.updateScan(req.ownerId, storageId, (existing) => {
           const nextData = {
             ...(existing.data || {}),
             vision,
@@ -600,16 +642,17 @@ export function createApp(options = {}) {
           locationSource
         };
 
-        // Automatically persist every scanned photo/video & its report into the Storage Vault
+        // Automatically encrypt & persist every scan strictly under this uploader's private key
         if (String(req.body?.saveToStorage || 'true').toLowerCase() !== 'false') {
           try {
-            const saved = await vault.saveScan({
+            const saved = await vault.saveScan(req.ownerId, {
               data: itemResult,
               imageBuffer: file.buffer,
               imageMimeType: file.mimetype || 'image/jpeg'
             });
             itemResult.storageId = saved.id;
             itemResult.mediaUrl = saved.summary.mediaUrl;
+            itemResult.encrypted = true;
           } catch {
             // Keep scan response working even if disk is temporarily unavailable
           }
@@ -668,7 +711,7 @@ export function createApp(options = {}) {
       if (coords) {
         const coordinates = buildCoordinateDetails(coords.lat, coords.lon);
         const address = await reverseGeocode(coordinates.lat, coordinates.lon);
-        await vault.saveSearch({
+        await vault.saveSearch(req.ownerId, {
           query: q,
           mode: 'coordinates',
           topResult: {
@@ -689,7 +732,7 @@ export function createApp(options = {}) {
 
       const results = await searchPlace(q);
       if (results.length > 0) {
-        await vault.saveSearch({
+        await vault.saveSearch(req.ownerId, {
           query: q,
           mode: 'search',
           topResult: results[0]
