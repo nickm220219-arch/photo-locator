@@ -43,6 +43,9 @@
     </form>
 
     <div class="header-actions">
+      <button id="training-modal-btn" class="btn btn-secondary btn-sm" title="View & manage user-trained location lessons">
+        🎓 Trained: <span id="training-count">0</span>
+      </button>
       <button id="vision-settings-btn" class="btn btn-vision btn-sm" title="Configure AI visual geolocation">
         <span class="status-dot" id="vision-status-dot"></span>
         <span id="vision-btn-label">AI Vision: Setup</span>
@@ -201,6 +204,21 @@
     </section>
   </main>
 
+  <!-- Training Memory Modal -->
+  <div id="training-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="training-modal-title">
+    <div class="modal-card modal-wide">
+      <div class="modal-header">
+        <h2 id="training-modal-title">🎓 Trained Location Memory</h2>
+        <button id="close-training-modal" class="btn btn-ghost btn-xs" aria-label="Close training memory">✕</button>
+      </div>
+      <p class="modal-desc">
+        Every time you click <strong>Yes</strong>, <strong>Not Precise Enough</strong>, or <strong>No (Wrong)</strong> on a photo, the lesson is stored here and automatically injected into future scans and Light Gemini research so the locator gets smarter over time.
+      </p>
+      <div id="training-stats-bar" class="training-stats-bar"></div>
+      <ul id="training-entries-list" class="training-entries-list"></ul>
+    </div>
+  </div>
+
   <!-- Full-Resolution Crisp Image Lightbox -->
   <div id="lightbox-modal" class="lightbox-backdrop hidden" role="dialog" aria-modal="true" aria-label="Full resolution image preview">
     <button id="close-lightbox-btn" class="lightbox-close" aria-label="Close full resolution view">✕</button>
@@ -239,6 +257,10 @@
         <label class="field">
           <span>Model</span>
           <input id="vision-model-input" type="text" placeholder="gemini-3-flash-preview" />
+          <div class="model-presets">
+            <button type="button" class="preset-chip" data-preset-model="gemini-3.5-flash-lite">⚡ Light Gemini (3.5 Flash Lite — Fast)</button>
+            <button type="button" class="preset-chip" data-preset-model="gemini-3-flash-preview">🧠 Deep Gemini (3 Flash Preview)</button>
+          </div>
         </label>
         <label class="field">
           <span>Forensic Speed &amp; Depth</span>

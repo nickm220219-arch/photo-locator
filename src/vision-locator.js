@@ -4,9 +4,17 @@ import { haversineKm } from './astronomy.js';
 import {
   groundVisionCandidates,
   applyGroundingSnap,
-  isGenericChainCandidate
+  isGenericChainCandidate,
+  queryPhoton
 } from './grounding.js';
-import { runWebResearchForCandidates } from './web-research.js';
+import {
+  runWebResearchForCandidates,
+  searchWikipediaSnippets
+} from './web-research.js';
+import {
+  retrieveRelevantTrainingMemory,
+  formatTrainingLessonsForPrompt
+} from './training-store.js';
 import { validateOllamaBaseUrl } from './security.js';
 import {
   BRAND_FORENSIC_PROMPT_BLOCK,
@@ -15,6 +23,7 @@ import {
 } from './brand-intelligence.js';
 
 const GEMINI_FALLBACK_MODELS = ['gemini-3-flash-preview', 'gemini-3.5-flash-lite'];
+export const LIGHT_GEMINI_MODEL = 'gemini-3.5-flash-lite';
 
 export const VISION_PROVIDERS = {
   gemini: {
@@ -62,7 +71,7 @@ Examine EVERY macro and micro visual detail across all provided frames/crops bef
      * NEVER default to a famous flagship branch of a retail chain (such as Sainsbury's Greenwich Millennium, Sainsbury's Camden, or Oxford Street) unless you see unmistakable visual proof of THAT exact branch (e.g., its exact road name, nearby landmark like IKEA/Odeon IMAX, or unique verified architecture)!
      * Chain stores like Sainsbury's, Tesco, Asda, Morrisons, Greggs, and Boots have hundreds of look-alike branches across the UK (e.g. Loughton, Chingford, Ilford, Greenwich, Clapham, etc.).
      * If the exact town/street/station/neighboring shop IS readable or uniquely identifiable, put it in streetAddress, searchQueries, and webSearchQueries.
-     * If the exact branch CANNOT be proven with certainty from the pixels alone, DO NOT guess a random branch! Set precisionTier to 'city', 'region', or 'country', give the true generalArea (e.g. "Northeast London / Essex Border, UK" or "Greater London Area, UK" or "United Kingdom"), set radiusKm realistically, and provide descriptive webSearchQueries (e.g. "Sainsbury's Loughton Old Station Road", "Sainsbury's red brick canopy Essex London") so our live web researcher can look up matching & similar branches!
+     * If the exact branch CANNOT be proven with certainty from the pixels alone, DO NOT guess a single branch! Give 3 to 5 DIFFERENT, spatially distinct plausible locations in "candidates" (ranked from most plausible general area / branch to alternative plausible areas/branches where the photo could have been taken!), each with its own realistic radiusKm and honest reasoning, plus descriptive webSearchQueries so our live web researcher can check them!
 ${BRAND_FORENSIC_PROMPT_BLOCK}
 
 Return STRICT JSON only (no markdown prose outside JSON) matching this exact schema:
@@ -166,7 +175,7 @@ CRITICAL VERIFICATION RULES:
 - Compare the user's photo carefully against the real-world surrounding context AND any Wikimedia reference photo!
 - Example of catching a famous-branch trap: if Pass 1 guessed "Sainsbury's Greenwich", check the real OSM surroundings for Greenwich (e.g. Bugsby's Way, IKEA, Charlton Retail Park) and any reference photo. If the user's photo shows a suburban town street / different facade / different car park that does NOT match Greenwich, REJECT Greenwich immediately!
 - Check all Similar Locations & Wikipedia snippets retrieved from the web — if a different branch (e.g. Loughton Old Station Road) clearly matches the photo's clues/surroundings, select that verified branch and adopt its exact coordinates!
-- If multiple similar branches could match and NONE can be 100% proven from the pixels, DO NOT force a wrong exact branch! Instead, set rank 1 to the honest General Area (e.g. "Greater London / Essex Border Area, UK") with a realistic radiusKm (so precisionPct accurately reflects general-area uncertainty), and list the top plausible specific branches in candidates #2/#3 or reasoning!
+- If multiple similar branches could match and NONE can be 100% proven from the pixels, DO NOT return only one guess! Return 3 to 5 genuinely DIFFERENT plausible locations in "candidates": rank 1 as the honest General Area (with realistic radiusKm) OR strongest match, followed by distinct alternative branches/towns where the photo could also have been taken!
 - Also fix any misread OCR digits (e.g. '141' vs '341') when OSM records clearly match the exact unique storefront.
 - Return the complete updated analysis in the EXACT same strict JSON schema as Pass 1.`;
 
@@ -344,7 +353,7 @@ export function parseVisionResponse(rawText) {
   const candidates = rawCandidates
     .map((c, idx) => normalizeCandidate(c, idx))
     .filter((c) => c.lat !== null && c.lon !== null)
-    .slice(0, 3);
+    .slice(0, 5);
 
   const baseResult = {
     summary: typeof parsed?.summary === 'string' ? parsed.summary : '',
@@ -559,14 +568,58 @@ export async function analyzePhotoVisually(
 }
 
 function refreshCandidateMetrics(candidates = []) {
-  return candidates.map((cand) => {
+  return candidates.map((cand, idx) => {
     const metrics = computePrecisionMetrics(cand.radiusKm, cand.precisionTier, Boolean(cand.grounding?.verified));
     return {
       ...cand,
+      rank: idx + 1,
       ...metrics,
       confidencePct: Math.round((cand.confidence || 0) * 100)
     };
   });
+}
+
+/**
+ * Guarantees multiple distinct plausible locations whenever the exact spot is uncertain!
+ * Pulls spatially distinct alternatives from live OpenStreetMap similarLocations so the user
+ * always sees multiple different places where the photo could have been taken.
+ */
+function ensureDiverseAlternatives(candidates = [], similarLocations = []) {
+  if (!Array.isArray(candidates) || candidates.length === 0) return candidates;
+  const top = candidates[0];
+  const isUncertain = !top.isExact || !top.grounding?.verified || (top.confidence || 0) < 0.90 || top.genericChainGuardTriggered;
+  if (!isUncertain && candidates.length >= 2) return candidates.slice(0, 5);
+
+  const result = [...candidates];
+  const isDistinct = (lat, lon) => result.every((existing) => (
+    typeof existing.lat !== 'number' || typeof existing.lon !== 'number'
+    || haversineKm(existing.lat, existing.lon, lat, lon) >= 0.8
+  ));
+
+  for (const sim of (Array.isArray(similarLocations) ? similarLocations : [])) {
+    if (result.length >= 5) break;
+    if (typeof sim.lat !== 'number' || typeof sim.lon !== 'number') continue;
+    if (!isDistinct(sim.lat, sim.lon)) continue;
+
+    const fallbackConf = Math.max(0.22, Number(((top.confidence || 0.65) - 0.12 * result.length).toFixed(2)));
+    result.push(normalizeCandidate({
+      rank: result.length + 1,
+      precisionTier: sim.street ? 'street_or_intersection' : 'city',
+      placeName: sim.city ? `${sim.name} (${sim.city})` : sim.name,
+      generalArea: [sim.city, sim.country].filter(Boolean).join(', ') || top.generalArea,
+      streetAddress: sim.street || null,
+      city: sim.city || null,
+      country: sim.country || top.country,
+      countryCode: sim.countryCode || top.countryCode,
+      lat: sim.lat,
+      lon: sim.lon,
+      radiusKm: sim.street ? 0.35 : 5,
+      confidence: fallbackConf,
+      reasoning: `Alternative matching location found via live OpenStreetMap web research (${sim.formattedLabel}).`
+    }, result.length));
+  }
+
+  return refreshCandidateMetrics(result.slice(0, 5));
 }
 
 /**
@@ -581,6 +634,7 @@ export async function runForensicVisualPipeline({
   contextMetadata = {},
   overrideConfig = {},
   analysisDepth = 'deep',
+  trainingStorePath = null,
   fetchImpl = fetch,
   groundingFetchImpl = fetch
 }) {
@@ -599,8 +653,18 @@ export async function runForensicVisualPipeline({
     throw new Error('No image buffer provided for visual analysis.');
   }
 
+  // Load any general past user training lessons before Pass 1
+  const initialLessons = await retrieveRelevantTrainingMemory({
+    textSnippets: contextMetadata?.hints ? Object.values(contextMetadata.hints).filter(Boolean) : []
+  }, 4, trainingStorePath);
+  const initialLessonsBlock = formatTrainingLessonsForPrompt(initialLessons);
+
   // Stage 1: Multi-frame Forensic Pass 1
-  const pass1Prompt = buildUserContextPrompt(contextMetadata, allImages.length);
+  const pass1BasePrompt = buildUserContextPrompt(contextMetadata, allImages.length);
+  const pass1Prompt = initialLessonsBlock
+    ? `${pass1BasePrompt}\n\n${initialLessonsBlock}`
+    : pass1BasePrompt;
+
   const pass1Call = await callVisionModel({
     images: allImages,
     systemPrompt: VISION_SYSTEM_PROMPT,
@@ -611,6 +675,15 @@ export async function runForensicVisualPipeline({
   });
 
   const pass1Parsed = parseVisionResponse(pass1Call.rawText);
+
+  // Retrieve targeted user-trained corrections matching the brands/country/text detected in Pass 1!
+  const targetedLessons = await retrieveRelevantTrainingMemory({
+    brands: (pass1Parsed.matchedBrands || []).map((b) => b.name),
+    countryCode: pass1Parsed.candidates[0]?.countryCode || null,
+    textSnippets: pass1Parsed.languageAndText?.detectedText || [],
+    summary: pass1Parsed.summary || ''
+  }, 5, trainingStorePath);
+  const targetedLessonsBlock = formatTrainingLessonsForPrompt(targetedLessons);
 
   // Stage 2: Run Ground-Truth Pinpointing + Live Web Research (Wikipedia, Similar Locations, OSM Context, Wikimedia Ref Photo) IN PARALLEL
   const [groundedStage, webResearch] = await Promise.all([
@@ -719,7 +792,8 @@ export async function runForensicVisualPipeline({
         wikiLines.length > 0
           ? `WIKIPEDIA WEB SEARCH SNIPPETS:\n${wikiLines.join('\n')}`
           : null,
-        'Re-inspect the user photo carefully against ALL real-world web/OSM evidence above. Reject any wrong famous branch (like Greenwich when surroundings do not match!), switch to a verified matching branch if proven, OR step back honestly to the General Area with realistic radiusKm if multiple similar branches could match. Return complete final strict JSON.'
+        targetedLessonsBlock || null,
+        'Re-inspect the user photo carefully against ALL real-world web/OSM evidence and user-trained lessons above. Reject any wrong famous branch (like Greenwich when surroundings do not match!), switch to a verified matching branch if proven, OR if uncertain return 3-5 DIFFERENT plausible locations (rank 1 = honest General Area or top candidate, ranks 2-5 = distinct alternative places). Return complete final strict JSON.'
       ].filter(Boolean).join('\n\n');
 
       const pass2Call = await callVisionModel({
@@ -772,6 +846,9 @@ export async function runForensicVisualPipeline({
     }
   }
 
+  // Guarantee multiple distinct possibilities whenever exact pinpoint is uncertain!
+  finalResult.candidates = ensureDiverseAlternatives(finalResult.candidates, webResearch.similarLocations);
+
   const anyGrounded = finalResult.candidates.some((c) => c.grounding?.verified);
   const publicRefPhotos = (webResearch.referencePhotos || []).map(({ buffer: _drop, ...meta }) => meta);
 
@@ -786,6 +863,7 @@ export async function runForensicVisualPipeline({
       groundingCandidatesChecked: groundedStage.allHits.length,
       webSimilarCount: webResearch.similarLocations.length,
       wikimediaRefChecked: publicRefPhotos.length,
+      trainingLessonsApplied: targetedLessons.length,
       durationMs: Date.now() - startedAt
     },
     webResearch: {
@@ -796,6 +874,193 @@ export async function runForensicVisualPipeline({
       referencePhotos: publicRefPhotos
     },
     ...finalResult
+  };
+}
+
+const LIGHT_CHAT_SYSTEM_PROMPT = `You are a fast, sharp OSINT geolocation research partner running on Light Gemini.
+You help the user investigate where a photo or video was taken through interactive conversation, deeper clue analysis, and live web/OpenStreetMap research.
+
+Rules:
+- Read the user's question/hint carefully (e.g. if they suggest a town like Loughton, ask about a brick style, store logo, road sign, or ask for alternative possibilities).
+- Visually inspect the attached photo (if provided) together with the existing forensic report, similar locations, and user-trained memory.
+- If you aren't 100% certain of one exact address, ALWAYS suggest 2 to 4 DIFFERENT plausible places/branches where the photo could have been taken, clearly stating how precise each estimate is (e.g., exact storefront vs general town/region).
+- Include 1 to 3 targeted "researchQueries" (OpenStreetMap/Wikipedia queries like "Sainsbury's Loughton Old Station Road" or "Sainsbury's Epping Essex") whenever looking up real branches/streets on the web would help answer the user!
+
+Return STRICT JSON only:
+{
+  "reply": "Clear, helpful conversational answer explaining what you see, what matches or rules out places, and next clues to check.",
+  "researchQueries": ["1 to 3 OpenStreetMap/Wikipedia search strings to verify live on the web"],
+  "refinedLocations": [
+    {
+      "placeName": "Specific branch/landmark or General Area name",
+      "streetAddress": "string or null",
+      "city": "string or null",
+      "country": "string or null",
+      "countryCode": "2-letter ISO code",
+      "lat": 0.0,
+      "lon": 0.0,
+      "radiusKm": 5,
+      "confidence": 0.72,
+      "reasoning": "Short reason why this location fits the conversation & photo"
+    }
+  ]
+}`;
+
+/**
+ * Interactive Light Gemini (`gemini-3.5-flash-lite`) Deep Research Chat Assistant.
+ * Lets the user talk to a fast light Gemini model about the photo and automatically runs
+ * live OpenStreetMap Photon + Wikipedia searches on any mentioned or proposed places!
+ */
+export async function chatResearchWithLightGemini({
+  message,
+  history = [],
+  photoImage = null,
+  photoAnalysis = null,
+  overrideConfig = {},
+  trainingStorePath = null,
+  fetchImpl = fetch,
+  groundingFetchImpl = fetch
+}) {
+  const startedAt = Date.now();
+  const userMsg = String(message || '').trim();
+  if (!userMsg) throw new Error('Please enter a message or question.');
+
+  // Prefer Light Gemini (`gemini-3.5-flash-lite`) for fast conversational research!
+  const baseConfig = detectConfiguredProvider(overrideConfig);
+  if (!baseConfig) {
+    throw new Error('No AI Vision provider configured.');
+  }
+  const lightConfig = baseConfig.provider === 'gemini'
+    ? { ...baseConfig, model: overrideConfig?.lightModel || LIGHT_GEMINI_MODEL }
+    : baseConfig;
+
+  const relevantLessons = await retrieveRelevantTrainingMemory({
+    brands: (photoAnalysis?.matchedBrands || []).map((b) => b.name),
+    countryCode: photoAnalysis?.candidates?.[0]?.countryCode || null,
+    textSnippets: [userMsg, ...(photoAnalysis?.languageAndText?.detectedText || [])],
+    summary: photoAnalysis?.summary || ''
+  }, 4, trainingStorePath);
+
+  const historyLines = (Array.isArray(history) ? history.slice(-6) : [])
+    .map((turn) => `${turn.role === 'assistant' ? 'ASSISTANT' : 'USER'}: ${String(turn.text || '').slice(0, 400)}`);
+
+  const contextLines = [
+    photoAnalysis ? `CURRENT PHOTO FORENSIC SUMMARY:\n${JSON.stringify({
+      summary: photoAnalysis.summary,
+      brands: (photoAnalysis.matchedBrands || []).map((b) => b.name),
+      detectedText: photoAnalysis.languageAndText?.detectedText || [],
+      architecture: photoAnalysis.architecture,
+      candidates: (photoAnalysis.candidates || []).slice(0, 5).map((c) => ({
+        placeName: c.placeName,
+        streetAddress: c.streetAddress,
+        city: c.city,
+        country: c.country,
+        precisionPct: c.precisionPct,
+        confidencePct: c.confidencePct
+      })),
+      similarLocations: (photoAnalysis.webResearch?.similarLocations || []).slice(0, 5).map((s) => s.formattedLabel)
+    })}` : null,
+    formatTrainingLessonsForPrompt(relevantLessons) || null,
+    historyLines.length > 0 ? `CONVERSATION HISTORY:\n${historyLines.join('\n')}` : null,
+    `USER QUESTION / CLUE:\n${userMsg}`
+  ].filter(Boolean).join('\n\n');
+
+  const images = photoImage?.buffer ? [photoImage] : [];
+  const callRes = await callVisionModel({
+    images,
+    systemPrompt: LIGHT_CHAT_SYSTEM_PROMPT,
+    userPrompt: contextLines,
+    config: lightConfig,
+    thinkingBudget: 256,
+    fetchImpl
+  });
+
+  let parsed;
+  try {
+    parsed = JSON.parse(stripJsonFences(callRes.rawText));
+  } catch {
+    parsed = { reply: String(callRes.rawText || '').trim(), researchQueries: [], refinedLocations: [] };
+  }
+
+  const queries = Array.isArray(parsed.researchQueries)
+    ? parsed.researchQueries.filter((q) => typeof q === 'string' && q.trim().length >= 3).slice(0, 3)
+    : [];
+
+  // Run live OpenStreetMap Photon + Wikipedia lookups for the research queries in parallel!
+  const biasCand = photoAnalysis?.candidates?.[0];
+  const [photonBatches, wikiBatches] = await Promise.all([
+    Promise.all(queries.map((q) => queryPhoton(q, biasCand?.lat ?? null, biasCand?.lon ?? null, groundingFetchImpl))),
+    Promise.all(queries.slice(0, 2).map((q) => searchWikipediaSnippets(q, groundingFetchImpl)))
+  ]);
+
+  const webHits = [];
+  const seenWeb = new Set();
+  for (const batch of photonBatches) {
+    for (const h of batch.slice(0, 3)) {
+      const k = `${h.lat.toFixed(4)},${h.lon.toFixed(4)}:${(h.name || '').toLowerCase()}`;
+      if (seenWeb.has(k)) continue;
+      seenWeb.add(k);
+      webHits.push({
+        type: 'osm',
+        title: h.name || h.street || 'OpenStreetMap Place',
+        subtitle: h.formattedLabel,
+        lat: h.lat,
+        lon: h.lon,
+        countryCode: h.countryCode
+      });
+    }
+  }
+  for (const batch of wikiBatches) {
+    for (const w of batch.slice(0, 2)) {
+      webHits.push({
+        type: 'wikipedia',
+        title: w.title,
+        subtitle: w.snippet,
+        url: w.url
+      });
+    }
+  }
+
+  // Normalize refined locations + enrich with exact Photon coordinates where matched
+  const rawRefined = Array.isArray(parsed.refinedLocations) ? parsed.refinedLocations : [];
+  const normalizedRefined = rawRefined
+    .map((c, idx) => normalizeCandidate(c, idx))
+    .filter((c) => c.lat !== null && c.lon !== null)
+    .slice(0, 5);
+
+  const groundedRefined = normalizedRefined.length > 0
+    ? (await groundVisionCandidates(normalizedRefined, groundingFetchImpl, photoAnalysis?.matchedBrands || [])).candidates
+    : [];
+
+  // Also include top OSM hits as clickable suggestedLocations if model didn't return coords yet
+  const suggestedLocations = refreshCandidateMetrics(groundedRefined);
+  for (const h of webHits.filter((w) => w.type === 'osm').slice(0, 4)) {
+    if (suggestedLocations.length >= 5) break;
+    const dup = suggestedLocations.some((s) => haversineKm(s.lat, s.lon, h.lat, h.lon) < 0.35);
+    if (dup) continue;
+    suggestedLocations.push(normalizeCandidate({
+      rank: suggestedLocations.length + 1,
+      precisionTier: 'street_or_intersection',
+      placeName: h.title,
+      generalArea: h.subtitle,
+      countryCode: h.countryCode,
+      lat: h.lat,
+      lon: h.lon,
+      radiusKm: 0.25,
+      confidence: 0.7,
+      reasoning: `Found live on OpenStreetMap during Light Gemini research (${h.subtitle}).`
+    }, suggestedLocations.length));
+  }
+
+  return {
+    model: callRes.usedModel,
+    reply: typeof parsed.reply === 'string' && parsed.reply.trim()
+      ? parsed.reply.trim()
+      : 'I reviewed the photo and searched OpenStreetMap/Wikipedia for matching locations below.',
+    researchQueries: queries,
+    suggestedLocations: refreshCandidateMetrics(suggestedLocations),
+    webHits: webHits.slice(0, 8),
+    durationMs: Date.now() - startedAt
   };
 }
 

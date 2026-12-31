@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createJpegWithExif, createStrippedJpeg } from '../src/jpeg-exif-builder.js';
@@ -25,8 +26,16 @@ import {
   analyzePhotoVisually,
   runForensicVisualPipeline,
   parseVisionResponse,
-  detectConfiguredProvider
+  detectConfiguredProvider,
+  chatResearchWithLightGemini,
+  LIGHT_GEMINI_MODEL
 } from '../src/vision-locator.js';
+import {
+  addTrainingFeedback,
+  getTrainingStats,
+  deleteTrainingEntry,
+  retrieveRelevantTrainingMemory
+} from '../src/training-store.js';
 import { createApp } from '../src/server.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -875,4 +884,273 @@ test('prevents false-snapping generic Sainsbury\'s to Greenwich and uses web res
   assert.ok(pipelineRes.webResearch.wikipediaSnippets.length >= 1);
   assert.equal(pipelineRes.webResearch.referencePhotos.length, 1);
   assert.equal(pipelineRes.webResearch.referencePhotos[0].buffer, undefined, 'Raw buffer must not be serialized in API response');
+});
+
+test('persists user training feedback, injects lessons into future scans, guarantees diverse alternatives when uncertain, and powers Light Gemini research chat', async () => {
+  const tempTrainingPath = path.join(os.tmpdir(), `geoforensics-train-${Date.now()}-${Math.random().toString(36).slice(2)}.json`);
+
+  try {
+    // 1. Save Yes / Not Precise / No training feedback entries
+    const wrongEntry = await addTrainingFeedback({
+      verdict: 'wrong',
+      filename: 'sainsburys-loughton.jpg',
+      predictedPlace: "Sainsbury's Greenwich",
+      predictedCountry: 'United Kingdom',
+      predictedCountryCode: 'GB',
+      predictedLat: 51.4911,
+      predictedLon: 0.0133,
+      actualPlace: "Sainsbury's Loughton, Old Station Road, IG10 4PE",
+      actualCountry: 'United Kingdom',
+      actualCountryCode: 'GB',
+      actualLat: 51.6431,
+      actualLon: 0.0545,
+      userNote: 'Low red-brick frontage with Loughton car park, NOT Greenwich Millennium roof',
+      brands: ["Sainsbury's"],
+      detectedText: ["Sainsbury's", 'Old Station Rd']
+    }, tempTrainingPath);
+
+    await addTrainingFeedback({
+      verdict: 'imprecise',
+      filename: 'essex-street.jpg',
+      predictedPlace: 'Greater London',
+      predictedCountryCode: 'GB',
+      actualPlace: 'Epping High Street, Essex',
+      actualCountryCode: 'GB',
+      brands: ['Greggs']
+    }, tempTrainingPath);
+
+    await addTrainingFeedback({
+      verdict: 'correct',
+      filename: 'condomerie.jpg',
+      predictedPlace: 'Condomerie, Warmoesstraat 141, Amsterdam',
+      predictedCountryCode: 'NL',
+      brands: ['Condomerie']
+    }, tempTrainingPath);
+
+    const stats = await getTrainingStats(tempTrainingPath);
+    assert.equal(stats.total, 3);
+    assert.equal(stats.correct, 1);
+    assert.equal(stats.imprecise, 1);
+    assert.equal(stats.wrong, 1);
+
+    // Retrieve relevant lessons for a Sainsbury's UK photo -> wrongEntry ranks #1
+    const relevant = await retrieveRelevantTrainingMemory({
+      brands: ["Sainsbury's"],
+      countryCode: 'GB',
+      textSnippets: ["Sainsbury's"]
+    }, 3, tempTrainingPath);
+    assert.equal(relevant[0].id, wrongEntry.id);
+
+    // 2. Pipeline injects USER-TRAINED MEMORY & fills >= 3 diverse candidates when uncertain!
+    let sawTrainingInPrompt = false;
+    const mockUncertainVision = async (_url, opts) => {
+      const promptText = JSON.parse(opts.body).contents[0].parts[0].text;
+      if (promptText.includes('USER-TRAINED MEMORY') && promptText.includes('Loughton')) {
+        sawTrainingInPrompt = true;
+      }
+      return {
+        ok: true,
+        async json() {
+          return {
+            candidates: [{
+              content: {
+                parts: [{
+                  text: JSON.stringify({
+                    summary: "Sainsbury's storefront in the Greater London / Essex area.",
+                    webSearchQueries: ["Sainsbury's Essex"],
+                    detectedBrands: [{ name: "Sainsbury's", logoOrVisualCue: 'Orange Sainsbury logo', footprintRegion: 'UK' }],
+                    candidates: [{
+                      rank: 1,
+                      precisionTier: 'region',
+                      placeName: "Sainsbury's — Greater London / Essex Area",
+                      generalArea: 'Greater London / West Essex, United Kingdom',
+                      city: 'London',
+                      country: 'United Kingdom',
+                      countryCode: 'GB',
+                      lat: 51.60,
+                      lon: 0.04,
+                      radiusKm: 20,
+                      confidence: 0.62,
+                      searchQueries: ["Sainsbury's Essex"]
+                    }]
+                  })
+                }]
+              }
+            }]
+          };
+        }
+      };
+    };
+
+    const mockMultiBranchFetch = async (url) => {
+      if (url.includes('photon.komoot.io')) {
+        return {
+          ok: true,
+          async json() {
+            return {
+              type: 'FeatureCollection',
+              features: [
+                {
+                  type: 'Feature',
+                  geometry: { coordinates: [0.0545, 51.6431] },
+                  properties: { name: "Sainsbury's", street: 'Old Station Road', city: 'Loughton', country: 'United Kingdom', countrycode: 'GB', osm_key: 'shop' }
+                },
+                {
+                  type: 'Feature',
+                  geometry: { coordinates: [0.0251, 51.5944] },
+                  properties: { name: "Sainsbury's", street: 'George Lane', city: 'South Woodford', country: 'United Kingdom', countrycode: 'GB', osm_key: 'shop' }
+                },
+                {
+                  type: 'Feature',
+                  geometry: { coordinates: [0.0725, 51.5591] },
+                  properties: { name: "Sainsbury's", street: 'Rodney Road', city: 'Ilford', country: 'United Kingdom', countrycode: 'GB', osm_key: 'shop' }
+                }
+              ]
+            };
+          }
+        };
+      }
+      if (url.includes('en.wikipedia.org')) {
+        return {
+          ok: true,
+          async json() {
+            return {
+              query: {
+                search: [{ title: 'Loughton', snippet: 'Loughton is a town in Essex with a Sainsbury store on Old Station Road.' }],
+                pages: {}
+              }
+            };
+          }
+        };
+      }
+      return { ok: true, async json() { return { elements: [], query: { pages: {} } }; } };
+    };
+
+    const img = { buffer: createStrippedJpeg(64, 64, [235, 110, 10]), mimeType: 'image/jpeg' };
+    const scanRes = await runForensicVisualPipeline({
+      primaryImage: img,
+      overrideConfig: { provider: 'gemini', apiKey: 'test-key' },
+      analysisDepth: 'fast',
+      trainingStorePath: tempTrainingPath,
+      fetchImpl: mockUncertainVision,
+      groundingFetchImpl: mockMultiBranchFetch
+    });
+
+    assert.equal(sawTrainingInPrompt, true, 'Pipeline must inject user-trained lessons into AI prompt');
+    assert.ok(scanRes.pipeline.trainingLessonsApplied >= 1);
+    assert.ok(scanRes.candidates.length >= 3, `Expected >= 3 diverse candidates when uncertain, got ${scanRes.candidates.length}`);
+    // Ensure alternative candidates are genuinely spatially distinct (>= 0.8 km apart)
+    for (let i = 0; i < scanRes.candidates.length; i++) {
+      for (let j = i + 1; j < scanRes.candidates.length; j++) {
+        const d = haversineKm(scanRes.candidates[i].lat, scanRes.candidates[i].lon, scanRes.candidates[j].lat, scanRes.candidates[j].lon);
+        assert.ok(d >= 0.8, `Candidates #${i + 1} and #${j + 1} should be distinct (>=0.8km), got ${d}km`);
+      }
+    }
+
+    // 3. Light Gemini Interactive Research Chat defaults to gemini-3.5-flash-lite + live OSM/Wikipedia research
+    let requestedChatUrl = '';
+    const mockLightChatFetch = async (url) => {
+      requestedChatUrl = url;
+      return {
+        ok: true,
+        async json() {
+          return {
+            candidates: [{
+              content: {
+                parts: [{
+                  text: JSON.stringify({
+                    reply: "Comparing your photo against West Essex branches, Sainsbury's Loughton (Old Station Road) and South Woodford (George Lane) are the closest visual matches.",
+                    researchQueries: ["Sainsbury's Loughton Old Station Road"],
+                    refinedLocations: [
+                      {
+                        placeName: "Sainsbury's Loughton",
+                        streetAddress: 'Old Station Road',
+                        city: 'Loughton',
+                        country: 'United Kingdom',
+                        countryCode: 'GB',
+                        lat: 51.6431,
+                        lon: 0.0545,
+                        radiusKm: 0.1,
+                        confidence: 0.88,
+                        reasoning: 'Matches Old Station Road car park and trained lesson.'
+                      }
+                    ]
+                  })
+                }]
+              }
+            }]
+          };
+        }
+      };
+    };
+
+    const chatRes = await chatResearchWithLightGemini({
+      message: 'Could this be the Sainsbury near Loughton station in Essex?',
+      history: [{ role: 'user', text: 'Check Essex branches' }],
+      photoImage: img,
+      photoAnalysis: scanRes,
+      overrideConfig: { provider: 'gemini', apiKey: 'test-key' },
+      trainingStorePath: tempTrainingPath,
+      fetchImpl: mockLightChatFetch,
+      groundingFetchImpl: mockMultiBranchFetch
+    });
+
+    assert.equal(LIGHT_GEMINI_MODEL, 'gemini-3.5-flash-lite');
+    assert.match(requestedChatUrl, /gemini-3\.5-flash-lite/);
+    assert.equal(chatRes.model, 'gemini-3.5-flash-lite');
+    assert.match(chatRes.reply, /Loughton/i);
+    assert.ok(chatRes.suggestedLocations.length >= 2, 'Should include refined + OSM research locations');
+    assert.ok(chatRes.webHits.some((w) => w.type === 'osm'), 'Should include live OSM hits');
+    assert.ok(chatRes.webHits.some((w) => w.type === 'wikipedia'), 'Should include live Wikipedia hits');
+
+    // 4. HTTP Training API endpoints (POST / GET / DELETE) on isolated store
+    const app = createApp({ trainingStorePath: tempTrainingPath });
+    const server = await new Promise((resolve) => {
+      const s = app.listen(0, '127.0.0.1', () => resolve(s));
+    });
+    const baseUrl = `http://127.0.0.1:${server.address().port}`;
+    try {
+      const listRes = await fetch(`${baseUrl}/api/training`);
+      assert.equal(listRes.status, 200);
+      const listBody = await listRes.json();
+      assert.equal(listBody.total, 3);
+
+      const postRes = await fetch(`${baseUrl}/api/training/feedback`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          verdict: 'correct',
+          filename: 'tesco-test.jpg',
+          predictedPlace: 'Tesco Extra Watford',
+          predictedCountryCode: 'GB',
+          predictedLat: 51.6565,
+          predictedLon: -0.3903,
+          actualLat: 51.6565,
+          actualLon: -0.3903,
+          brands: ['Tesco']
+        })
+      });
+      assert.equal(postRes.status, 200);
+      const postBody = await postRes.json();
+      assert.equal(postBody.ok, true);
+      assert.equal(postBody.stats.total, 4);
+
+      const delRes = await fetch(`${baseUrl}/api/training/${encodeURIComponent(postBody.entry.id)}`, {
+        method: 'DELETE'
+      });
+      assert.equal(delRes.status, 200);
+      const delBody = await delRes.json();
+      assert.equal(delBody.ok, true);
+      assert.equal(delBody.stats.total, 3);
+    } finally {
+      await new Promise((resolve) => server.close(resolve));
+    }
+
+    // Direct delete check
+    const directDel = await deleteTrainingEntry(wrongEntry.id, tempTrainingPath);
+    assert.equal(directDel.deleted, true);
+    assert.equal(directDel.count, 2);
+  } finally {
+    await fs.rm(tempTrainingPath, { force: true });
+  }
 });

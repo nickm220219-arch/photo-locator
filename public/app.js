@@ -14,10 +14,12 @@ const state = {
   solverLayer: null,
   clueLayer: null,
   similarLayer: null,
+  altCandidatesLayer: null,
   selectedClueIds: new Set(),
   nextId: 1,
   envVisionProvider: null,
   requiresAccessCode: false,
+  trainingStats: { total: 0, correct: 0, imprecise: 0, wrong: 0, entries: [] },
   visionSettings: loadVisionSettings()
 };
 
@@ -149,11 +151,17 @@ const searchResultsList = document.getElementById('search-results-list');
 const searchResultsTitle = document.getElementById('search-results-title');
 const closeSearchDrawer = document.getElementById('close-search-drawer');
 
-// Lightbox
+// Lightbox & Training Modal
 const lightboxModal = document.getElementById('lightbox-modal');
 const lightboxImg = document.getElementById('lightbox-img');
 const lightboxCaption = document.getElementById('lightbox-caption');
 const closeLightboxBtn = document.getElementById('close-lightbox-btn');
+const trainingModalBtn = document.getElementById('training-modal-btn');
+const trainingCountEl = document.getElementById('training-count');
+const trainingModal = document.getElementById('training-modal');
+const closeTrainingModal = document.getElementById('close-training-modal');
+const trainingStatsBar = document.getElementById('training-stats-bar');
+const trainingEntriesList = document.getElementById('training-entries-list');
 
 // Tabs
 const tabPhotos = document.getElementById('tab-photos');
@@ -233,6 +241,7 @@ L.control.layers({
 state.solverLayer = L.layerGroup().addTo(map);
 state.clueLayer = L.layerGroup().addTo(map);
 state.similarLayer = L.layerGroup().addTo(map);
+state.altCandidatesLayer = L.layerGroup().addTo(map);
 
 solverDate.value = new Date().toISOString().slice(0, 16);
 
@@ -877,6 +886,31 @@ function gaugeColor(pct) {
 
 function refreshSimilarMarkers(item) {
   state.similarLayer.clearLayers();
+  state.altCandidatesLayer.clearLayers();
+
+  // Plot ALL alternative candidate pins (#2, #3, #4, #5) so when uncertain the user sees every possible spot on the map!
+  const cands = item?.data?.vision?.candidates || [];
+  const activeIdx = item?.activeCandidateIdx || 0;
+  if (cands.length > 1) {
+    cands.forEach((c, idx) => {
+      if (idx === activeIdx || typeof c.lat !== 'number' || typeof c.lon !== 'number') return;
+      const altIcon = L.divIcon({
+        className: '',
+        html: `<div class="alt-cand-marker">#${idx + 1}</div>`,
+        iconSize: [24, 24],
+        iconAnchor: [12, 12]
+      });
+      const marker = L.marker([c.lat, c.lon], { icon: altIcon, zIndexOffset: 150 })
+        .bindPopup(`<div class="popup-box"><div class="popup-title">Option #${idx + 1}: ${escapeHtml(c.flag || '')} ${escapeHtml(c.placeName)}</div><div>Precision: ${c.precisionPct ?? 50}% (${escapeHtml(formatRadius(c.radiusKm))}) • Confidence: ${c.confidencePct ?? 50}%</div><div>${escapeHtml(c.reasoning || '')}</div></div>`)
+        .addTo(state.altCandidatesLayer);
+      marker.on('click', () => {
+        item.activeCandidateIdx = idx;
+        refreshPinMarkers();
+        renderInspector();
+      });
+    });
+  }
+
   const simList = item?.data?.vision?.webResearch?.similarLocations || [];
   if (simList.length === 0) return;
 
@@ -899,6 +933,7 @@ function renderInspector() {
   const item = state.items.find((i) => i.id === state.selectedId);
   if (!item) {
     state.similarLayer.clearLayers();
+    state.altCandidatesLayer.clearLayers();
     inspector.classList.add('hidden');
     inspectorContent.innerHTML = '';
     return;
@@ -1030,6 +1065,55 @@ function renderInspector() {
   }
 
   html += `
+    <div class="training-card">
+      <h3>🎓 Train This Locator <span>${item.feedbackVerdict ? `Saved: ${escapeHtml(item.feedbackVerdict)}` : 'Is this area right?'}</span></h3>
+      <div class="training-btn-row">
+        <button type="button" class="btn-train yes${item.feedbackVerdict === 'correct' ? ' active' : ''}" data-verdict="correct">✓ Yes — Right</button>
+        <button type="button" class="btn-train imprecise${item.feedbackVerdict === 'imprecise' ? ' active' : ''}" data-verdict="imprecise">~ Not Precise</button>
+        <button type="button" class="btn-train no${item.feedbackVerdict === 'wrong' ? ' active' : ''}" data-verdict="wrong">✕ No — Wrong</button>
+      </div>
+      <div id="training-correction-form" class="training-correction-form${item.showCorrectionForm ? '' : ' hidden'}">
+        <input id="train-actual-place" type="text" placeholder="Where was it actually? (e.g. Sainsbury's Loughton, Old Station Rd, IG10)" value="${escapeHtml(item.draftActualPlace || '')}" />
+        <input id="train-user-note" type="text" placeholder="What visual clue proves it? (optional, e.g. brick facade / road sign)" value="${escapeHtml(item.draftUserNote || '')}" />
+        <div class="training-form-actions">
+          <button type="button" id="save-training-btn" class="btn btn-primary btn-sm" style="flex:1;">Save Lesson to Memory</button>
+          <button type="button" id="ask-light-from-correction" class="btn btn-secondary btn-sm">Ask Light Gemini</button>
+        </div>
+      </div>
+      ${item.feedbackMessage ? `<div class="training-saved-note">${escapeHtml(item.feedbackMessage)}</div>` : ''}
+    </div>
+
+    <div class="chat-card">
+      <h3>💬 Light Gemini Research Chat <span>gemini-3.5-flash-lite</span></h3>
+      <div class="chat-quick-chips">
+        <button type="button" class="preset-chip chat-quick-btn" data-q="Give me 4 different possible branches or towns where this photo could have been taken and compare their clues.">Give other possible places</button>
+        <button type="button" class="preset-chip chat-quick-btn" data-q="Inspect every store logo, brick detail, sign, and car park feature closely and search OpenStreetMap for matching locations.">Deeper logo &amp; brick research</button>
+        <button type="button" class="preset-chip chat-quick-btn" data-q="${escapeHtml(matchedBrands[0] ? `Search for similar ${matchedBrands[0].name} branches in this region that match this building layout.` : 'Search nearby streets, stations, and similar landmarks in this region.')}">${escapeHtml(matchedBrands[0] ? `Search ${matchedBrands[0].name} branches` : 'Check nearby landmarks')}</button>
+      </div>
+      <div id="chat-messages" class="chat-messages">
+        ${(item.chatHistory || []).length === 0
+          ? '<div class="muted-text" style="font-size:11px;">Ask Light Gemini to investigate specific towns, store branches, signs, or alternative locations for this photo...</div>'
+          : (item.chatHistory || []).map((m) => `
+              <div class="chat-bubble ${m.role === 'user' ? 'user' : 'assistant'}">
+                <div>${escapeHtml(m.text)}</div>
+                ${m.suggestedLocations?.length ? `
+                  <div class="chat-suggested-locs">
+                    ${m.suggestedLocations.map((loc) => `
+                      <button type="button" class="chat-loc-pill" data-chat-lat="${loc.lat}" data-chat-lon="${loc.lon}" data-chat-label="${escapeHtml(loc.placeName)}" data-chat-sub="${escapeHtml(loc.generalArea || loc.reasoning || '')}">
+                        📍 ${escapeHtml(loc.flag || '')} <strong>${escapeHtml(loc.placeName)}</strong> — ${loc.precisionPct ?? 50}% prec (${escapeHtml(formatRadius(loc.radiusKm))})
+                      </button>
+                    `).join('')}
+                  </div>
+                ` : ''}
+              </div>
+            `).join('')}
+      </div>
+      <form id="chat-research-form" class="chat-input-row">
+        <input id="chat-research-input" type="text" placeholder="Talk to Light Gemini (e.g. 'Could this be Loughton Sainsbury's? Check Old Station Rd')" autocomplete="off" />
+        <button type="submit" id="chat-research-send" class="btn btn-primary btn-sm">Ask</button>
+      </form>
+    </div>
+
     <button id="deep-visual-scan-btn" class="btn btn-ai btn-sm">
       ${getActiveVisionConfig()
         ? `✨ Re-Run Forensic Scan (${escapeHtml(getActiveVisionConfig().label)} • ${state.visionSettings.depth === 'fast' ? 'Turbo 1-Pass' : 'Smart Deep + OSM'})`
@@ -1108,7 +1192,7 @@ function renderInspector() {
   if (vision) {
     html += `
       <div class="detail-card">
-        <h3>Forensic Intelligence Breakdown <span>${escapeHtml(vision.model || vision.providerLabel || vision.provider)}</span></h3>
+        <h3>${vision.candidates?.length > 1 ? `Possible Locations (${vision.candidates.length} Options)` : 'Forensic Intelligence Breakdown'} <span>${escapeHtml(vision.model || vision.providerLabel || vision.provider)}</span></h3>
         ${vision.summary ? `<p class="ai-summary">${escapeHtml(vision.summary)}</p>` : ''}
         ${vision.candidates?.length ? `
           <div class="candidate-list">
@@ -1312,6 +1396,77 @@ function renderInspector() {
     deepBtn.addEventListener('click', () => runDeepVisualScan(item));
   }
 
+  // Training feedback button bindings
+  for (const tBtn of inspectorContent.querySelectorAll('.btn-train')) {
+    tBtn.addEventListener('click', async () => {
+      const verdict = tBtn.getAttribute('data-verdict');
+      item.feedbackVerdict = verdict;
+      if (verdict === 'correct') {
+        item.showCorrectionForm = false;
+        await submitTrainingFeedback(item, 'correct', '', '');
+      } else {
+        item.showCorrectionForm = true;
+        renderInspector();
+        document.getElementById('train-actual-place')?.focus();
+      }
+    });
+  }
+
+  const saveTrainBtn = document.getElementById('save-training-btn');
+  if (saveTrainBtn) {
+    saveTrainBtn.addEventListener('click', async () => {
+      const actualPlace = document.getElementById('train-actual-place')?.value.trim() || '';
+      const userNote = document.getElementById('train-user-note')?.value.trim() || '';
+      item.draftActualPlace = actualPlace;
+      item.draftUserNote = userNote;
+      await submitTrainingFeedback(item, item.feedbackVerdict || 'wrong', actualPlace, userNote);
+    });
+  }
+
+  const askFromCorrBtn = document.getElementById('ask-light-from-correction');
+  if (askFromCorrBtn) {
+    askFromCorrBtn.addEventListener('click', () => {
+      const actualPlace = document.getElementById('train-actual-place')?.value.trim() || '';
+      const userNote = document.getElementById('train-user-note')?.value.trim() || '';
+      const q = actualPlace
+        ? `Check if this photo matches "${actualPlace}"${userNote ? ` (clue: ${userNote})` : ''}. Search OpenStreetMap and compare it against other similar branches.`
+        : 'Look closer at the photo and suggest 4 different possible locations with exact reasoning.';
+      sendLightGeminiChat(item, q);
+    });
+  }
+
+  // Light Gemini Research Chat bindings
+  const chatForm = document.getElementById('chat-research-form');
+  if (chatForm) {
+    chatForm.addEventListener('submit', (e) => {
+      e.preventDefault();
+      const inputEl = document.getElementById('chat-research-input');
+      const msg = inputEl?.value.trim() || '';
+      if (!msg) return;
+      inputEl.value = '';
+      sendLightGeminiChat(item, msg);
+    });
+  }
+
+  for (const qChip of inspectorContent.querySelectorAll('.chat-quick-btn')) {
+    qChip.addEventListener('click', () => {
+      const q = qChip.getAttribute('data-q') || '';
+      if (q) sendLightGeminiChat(item, q);
+    });
+  }
+
+  for (const locBtn of inspectorContent.querySelectorAll('.chat-loc-pill')) {
+    locBtn.addEventListener('click', () => {
+      const lat = Number(locBtn.getAttribute('data-chat-lat'));
+      const lon = Number(locBtn.getAttribute('data-chat-lon'));
+      const label = locBtn.getAttribute('data-chat-label') || 'Light Gemini Research Match';
+      const sub = locBtn.getAttribute('data-chat-sub') || '';
+      if (Number.isFinite(lat) && Number.isFinite(lon)) {
+        plotSearchPin(lat, lon, `💬 ${label}`, sub);
+      }
+    });
+  }
+
   for (const card of inspectorContent.querySelectorAll('.candidate-card')) {
     card.addEventListener('click', () => {
       const idx = Number(card.getAttribute('data-cand-idx'));
@@ -1347,6 +1502,155 @@ function renderInspector() {
         btn.textContent = 'Failed';
       }
     });
+  }
+}
+
+async function fetchTrainingStats() {
+  try {
+    const res = await fetch('/api/training', { headers: buildAccessHeaders() });
+    if (!res.ok) return;
+    const data = await res.json();
+    state.trainingStats = data;
+    if (trainingCountEl) trainingCountEl.textContent = String(data.total || 0);
+  } catch {
+    // ignore
+  }
+}
+
+function renderTrainingModal() {
+  const s = state.trainingStats || { total: 0, correct: 0, imprecise: 0, wrong: 0, entries: [] };
+  trainingStatsBar.innerHTML = `
+    <div class="t-stat"><strong>${s.total}</strong><span>Lessons</span></div>
+    <div class="t-stat"><strong style="color:#34d399;">${s.correct}</strong><span>Correct</span></div>
+    <div class="t-stat"><strong style="color:#fbbf24;">${s.imprecise}</strong><span>Imprecise</span></div>
+    <div class="t-stat"><strong style="color:#f87171;">${s.wrong}</strong><span>Corrected</span></div>
+  `;
+  if (!s.entries || s.entries.length === 0) {
+    trainingEntriesList.innerHTML = '<li class="empty-state">No training feedback saved yet. Scan a photo and click Yes, Not Precise, or No to teach the locator!</li>';
+    return;
+  }
+  trainingEntriesList.innerHTML = '';
+  for (const e of s.entries) {
+    const li = document.createElement('li');
+    li.className = 'training-entry-row';
+    const badgeClass = e.verdict === 'correct' ? 'badge-ok' : (e.verdict === 'imprecise' ? 'badge-warn' : 'badge-ai');
+    li.innerHTML = `
+      <div>
+        <div><span class="badge ${badgeClass}">${escapeHtml(e.verdict.toUpperCase())}</span> <strong>${escapeHtml(e.actualPlace || e.predictedPlace || e.filename)}</strong></div>
+        ${e.predictedPlace && e.actualPlace ? `<div class="muted-text">Was guessed: ${escapeHtml(e.predictedPlace)}</div>` : ''}
+        ${e.userNote ? `<div style="color:#cbd5e1;margin-top:2px;">Clue: ${escapeHtml(e.userNote)}</div>` : ''}
+        ${e.brands?.length ? `<div class="muted-text">Brands: ${escapeHtml(e.brands.join(', '))}</div>` : ''}
+      </div>
+      <button type="button" class="remove-btn" title="Delete lesson">✕</button>
+    `;
+    li.querySelector('.remove-btn').addEventListener('click', async () => {
+      await fetch(`/api/training/${encodeURIComponent(e.id)}`, { method: 'DELETE', headers: buildAccessHeaders() });
+      await fetchTrainingStats();
+      renderTrainingModal();
+    });
+    trainingEntriesList.appendChild(li);
+  }
+}
+
+async function submitTrainingFeedback(item, verdict, actualPlace, userNote) {
+  const d = item.data;
+  const activeCand = d.vision?.candidates?.[item.activeCandidateIdx || 0];
+  const coords = d.coordinates || activeCand?.coordinates || null;
+
+  showStatus('Saving your training feedback to locator memory...', 'loading');
+  try {
+    const res = await fetch('/api/training/feedback', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', ...buildAccessHeaders() },
+      body: JSON.stringify({
+        verdict,
+        filename: d.filename,
+        predictedPlace: activeCand?.placeName || d.address?.displayName || null,
+        predictedCountry: activeCand?.country || d.address?.country || null,
+        predictedCountryCode: activeCand?.countryCode || d.address?.countryCode || null,
+        predictedLat: coords?.lat ?? null,
+        predictedLon: coords?.lon ?? null,
+        actualPlace,
+        userNote,
+        brands: (d.vision?.matchedBrands || []).map((b) => b.name),
+        detectedText: d.vision?.languageAndText?.detectedText || [],
+        architectureSummary: d.vision?.architecture?.regionalStyle || d.vision?.architecture?.brickAndMasonry || null,
+        summary: d.vision?.summary || null
+      })
+    });
+    const payload = await res.json();
+    if (!res.ok) throw new Error(payload.error || `HTTP ${res.status}`);
+
+    state.trainingStats = payload.stats;
+    if (trainingCountEl) trainingCountEl.textContent = String(payload.stats.total || 0);
+
+    item.showCorrectionForm = false;
+    const savedLoc = payload.entry?.actualPlace
+      ? `Learned "${payload.entry.actualPlace}"${payload.entry.actualLat ? ` (${payload.entry.actualLat}, ${payload.entry.actualLon})` : ''}!`
+      : (verdict === 'correct' ? 'Confirmed as accurate in training memory!' : 'Recorded feedback in training memory!');
+    item.feedbackMessage = `✓ ${savedLoc}`;
+    renderInspector();
+    showStatus(`Training saved (${payload.stats.total} total lessons). Future scans will apply this lesson!`, 'success');
+
+    // If user gave a corrected place and it geocoded cleanly, jump the map to their true spot!
+    if (payload.entry?.actualLat && payload.entry?.actualLon) {
+      plotSearchPin(payload.entry.actualLat, payload.entry.actualLon, `🎓 Trained Location: ${payload.entry.actualPlace}`, userNote || 'Saved to training memory');
+    }
+  } catch (err) {
+    showStatus(`Could not save training feedback: ${err.message}`, 'error');
+  }
+}
+
+async function sendLightGeminiChat(item, userMessage) {
+  if (!getActiveVisionConfig()) {
+    openVisionModal();
+    return;
+  }
+  item.chatHistory = item.chatHistory || [];
+  item.chatHistory.push({ role: 'user', text: userMessage });
+  renderInspector();
+
+  const sendBtn = document.getElementById('chat-research-send');
+  if (sendBtn) {
+    sendBtn.disabled = true;
+    sendBtn.textContent = '...';
+  }
+  showStatus('Light Gemini (3.5 Flash Lite) is researching your question & searching OpenStreetMap...', 'loading');
+
+  try {
+    const form = new FormData();
+    const uploadBlob = item.resizedBlob || item.file;
+    if (uploadBlob) {
+      form.append('photo', uploadBlob, item.data.filename);
+    }
+    form.append('message', userMessage);
+    form.append('history', JSON.stringify(item.chatHistory.slice(-6).map((m) => ({ role: m.role, text: m.text }))));
+    form.append('photoAnalysis', JSON.stringify(item.data.vision || {}));
+
+    const res = await fetch('/api/chat-research', {
+      method: 'POST',
+      headers: buildVisionHeaders(),
+      body: form
+    });
+    const payload = await res.json();
+    if (!res.ok) throw new Error(payload.error || `HTTP ${res.status}`);
+
+    item.chatHistory.push({
+      role: 'assistant',
+      text: payload.reply,
+      suggestedLocations: payload.suggestedLocations || [],
+      webHits: payload.webHits || []
+    });
+    renderInspector();
+
+    const chatBox = document.getElementById('chat-messages');
+    if (chatBox) chatBox.scrollTop = chatBox.scrollHeight;
+
+    showStatus(`Light Gemini researched ${payload.webHits?.length || 0} web/OSM matches in ${(payload.durationMs / 1000).toFixed(1)}s.`, 'success');
+  } catch (err) {
+    item.chatHistory.push({ role: 'assistant', text: `Research error: ${err.message}` });
+    renderInspector();
+    showStatus(`Light Gemini chat error: ${err.message}`, 'error');
   }
 }
 
@@ -2030,8 +2334,35 @@ document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') {
     lightboxModal.classList.add('hidden');
     visionModal.classList.add('hidden');
+    trainingModal.classList.add('hidden');
   }
 });
+
+if (trainingModalBtn) {
+  trainingModalBtn.addEventListener('click', async () => {
+    await fetchTrainingStats();
+    renderTrainingModal();
+    trainingModal.classList.remove('hidden');
+  });
+}
+if (closeTrainingModal) {
+  closeTrainingModal.addEventListener('click', () => trainingModal.classList.add('hidden'));
+}
+if (trainingModal) {
+  trainingModal.addEventListener('click', (e) => {
+    if (e.target === trainingModal) trainingModal.classList.add('hidden');
+  });
+}
+for (const presetBtn of document.querySelectorAll('[data-preset-model]')) {
+  presetBtn.addEventListener('click', () => {
+    const m = presetBtn.getAttribute('data-preset-model');
+    if (m) {
+      visionProviderSelect.value = 'gemini';
+      visionModelInput.value = m;
+      syncModalFields();
+    }
+  });
+}
 
 tabPhotos.addEventListener('click', () => {
   tabPhotos.classList.add('active');
@@ -2093,6 +2424,7 @@ clearOverlaysBtn.addEventListener('click', () => {
   state.solverLayer.clearLayers();
   state.clueLayer.clearLayers();
   state.similarLayer.clearLayers();
+  state.altCandidatesLayer.clearLayers();
   solverStatus.classList.add('hidden');
   updateLegendVisibility();
 });
@@ -2179,4 +2511,5 @@ visionClearBtn.addEventListener('click', () => {
 
 updateControls();
 fetchEnvVisionConfig();
+fetchTrainingStats();
 loadClueCatalog();

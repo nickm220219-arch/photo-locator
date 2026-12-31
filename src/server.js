@@ -18,10 +18,18 @@ import {
 import { getClueCatalog, deduceLocationFromClues } from './clue-deducer.js';
 import {
   VISION_PROVIDERS,
+  LIGHT_GEMINI_MODEL,
   detectConfiguredProvider,
   runForensicVisualPipeline,
+  chatResearchWithLightGemini,
   testVisionConnection
 } from './vision-locator.js';
+import { queryPhoton } from './grounding.js';
+import {
+  addTrainingFeedback,
+  deleteTrainingEntry,
+  getTrainingStats
+} from './training-store.js';
 import {
   isLoopbackIp,
   securityHeadersMiddleware,
@@ -141,6 +149,8 @@ export function createApp(options = {}) {
     }
   });
 
+  const trainingStorePath = options.trainingStorePath || null;
+
   app.get('/api/health', (_req, res) => {
     res.json({
       ok: true,
@@ -173,6 +183,85 @@ export function createApp(options = {}) {
       res.status(result.ok ? 200 : 400).json(result);
     } catch (err) {
       res.status(400).json({ ok: false, error: err?.message || 'Invalid provider configuration' });
+    }
+  });
+
+  app.get('/api/training', async (_req, res) => {
+    const stats = await getTrainingStats(trainingStorePath);
+    res.json(stats);
+  });
+
+  app.post('/api/training/feedback', async (req, res) => {
+    try {
+      const body = req.body || {};
+      if (!['correct', 'imprecise', 'wrong'].includes(body.verdict)) {
+        return res.status(400).json({ error: 'verdict must be "correct", "imprecise", or "wrong".' });
+      }
+
+      let actualLat = body.actualLat;
+      let actualLon = body.actualLon;
+      let actualCountry = body.actualCountry || null;
+      let actualCountryCode = body.actualCountryCode || null;
+
+      // Auto-resolve user's corrected place name to real coordinates so future scans learn the exact spot!
+      if (body.actualPlace && (!Number.isFinite(Number(actualLat)) || !Number.isFinite(Number(actualLon)))) {
+        const hits = await queryPhoton(String(body.actualPlace).trim(), body.predictedLat ?? null, body.predictedLon ?? null);
+        if (hits[0]) {
+          actualLat = hits[0].lat;
+          actualLon = hits[0].lon;
+          actualCountry = actualCountry || hits[0].country || null;
+          actualCountryCode = actualCountryCode || hits[0].countryCode || null;
+        }
+      }
+
+      const entry = await addTrainingFeedback({
+        ...body,
+        actualLat,
+        actualLon,
+        actualCountry,
+        actualCountryCode
+      }, trainingStorePath);
+      const stats = await getTrainingStats(trainingStorePath);
+      res.json({ ok: true, entry, stats });
+    } catch (err) {
+      res.status(400).json({ error: err?.message || 'Could not save training feedback' });
+    }
+  });
+
+  app.delete('/api/training/:id', async (req, res) => {
+    const result = await deleteTrainingEntry(req.params.id, trainingStorePath);
+    const stats = await getTrainingStats(trainingStorePath);
+    res.json({ ok: result.deleted, stats });
+  });
+
+  app.post('/api/chat-research', scanLimiter, upload.single('photo'), async (req, res) => {
+    try {
+      const message = String(req.body?.message || '').trim();
+      if (!message) {
+        return res.status(400).json({ error: 'Please provide a message to research.' });
+      }
+      const override = extractVisionOverride(req);
+      const history = safeJsonParse(req.body?.history, []) || [];
+      const photoAnalysis = safeJsonParse(req.body?.photoAnalysis, null);
+      const photoImage = req.file
+        ? { buffer: req.file.buffer, mimeType: req.file.mimetype || 'image/jpeg' }
+        : null;
+
+      const result = await chatResearchWithLightGemini({
+        message,
+        history,
+        photoImage,
+        photoAnalysis,
+        overrideConfig: {
+          ...override,
+          lightModel: req.body?.lightModel || LIGHT_GEMINI_MODEL
+        },
+        trainingStorePath
+      });
+      res.json(result);
+    } catch (err) {
+      const status = Number(err?.statusCode) || 400;
+      res.status(status).json({ error: err?.message || 'Light Gemini research failed' });
     }
   });
 
@@ -246,7 +335,8 @@ export function createApp(options = {}) {
         extraImages: extraFiles.map((f) => ({ buffer: f.buffer, mimeType: f.mimetype || 'image/jpeg' })),
         contextMetadata: context,
         overrideConfig: override,
-        analysisDepth
+        analysisDepth,
+        trainingStorePath
       });
 
       let address = null;
@@ -343,7 +433,8 @@ export function createApp(options = {}) {
               extraImages: extraFiles.map((f) => ({ buffer: f.buffer, mimeType: f.mimetype || 'image/jpeg' })),
               contextMetadata: nonGpsContext,
               overrideConfig: visionOverride,
-              analysisDepth
+              analysisDepth,
+              trainingStorePath
             });
 
             const top = vision.candidates?.[0];

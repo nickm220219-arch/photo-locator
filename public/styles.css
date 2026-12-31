@@ -939,6 +939,294 @@ html, body {
   box-shadow: 0 2px 8px rgba(0, 0, 0, 0.5);
 }
 
+.alt-cand-marker {
+  width: 24px;
+  height: 24px;
+  border-radius: 50%;
+  background: rgba(167, 139, 250, 0.92);
+  border: 2px solid #f5f3ff;
+  color: #1e1b4b;
+  font-size: 11px;
+  font-weight: 800;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  box-shadow: 0 3px 10px rgba(0, 0, 0, 0.45);
+}
+
+/* Training Feedback Controls */
+.training-card {
+  background: linear-gradient(135deg, rgba(16, 185, 129, 0.08), rgba(56, 189, 248, 0.08));
+  border: 1px solid rgba(56, 189, 248, 0.3);
+  border-radius: 10px;
+  padding: 10px 12px;
+}
+
+.training-card h3 {
+  font-size: 10.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: #bae6fd;
+  margin-bottom: 7px;
+  display: flex;
+  justify-content: space-between;
+}
+
+.training-btn-row {
+  display: grid;
+  grid-template-columns: 1fr 1.25fr 1fr;
+  gap: 6px;
+}
+
+.btn-train {
+  padding: 7px 6px;
+  border-radius: 8px;
+  font-size: 11px;
+  font-weight: 700;
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--text);
+  cursor: pointer;
+  transition: all 0.15s;
+}
+
+.btn-train.yes:hover, .btn-train.yes.active {
+  background: rgba(16, 185, 129, 0.22);
+  border-color: var(--success);
+  color: #6ee7b7;
+}
+
+.btn-train.imprecise:hover, .btn-train.imprecise.active {
+  background: rgba(245, 158, 11, 0.22);
+  border-color: var(--warning);
+  color: #fde68a;
+}
+
+.btn-train.no:hover, .btn-train.no.active {
+  background: rgba(239, 68, 68, 0.22);
+  border-color: var(--danger);
+  color: #fecaca;
+}
+
+.training-correction-form {
+  margin-top: 9px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+}
+
+.training-correction-form input {
+  background: var(--bg);
+  border: 1px solid var(--border-strong);
+  border-radius: 7px;
+  color: var(--text);
+  font-family: inherit;
+  font-size: 12px;
+  padding: 6.5px 9px;
+  outline: none;
+}
+
+.training-correction-form input:focus {
+  border-color: var(--accent);
+}
+
+.training-form-actions {
+  display: flex;
+  gap: 6px;
+}
+
+.training-saved-note {
+  margin-top: 7px;
+  font-size: 11.5px;
+  color: #6ee7b7;
+  font-weight: 600;
+}
+
+/* Light Gemini Research Chat */
+.chat-card {
+  background: linear-gradient(180deg, rgba(21, 31, 52, 0.65), rgba(7, 11, 20, 0.85));
+  border: 1px solid rgba(167, 139, 250, 0.35);
+  border-radius: 10px;
+  padding: 10px 12px;
+}
+
+.chat-card h3 {
+  font-size: 10.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: #ddd6fe;
+  margin-bottom: 6px;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+
+.chat-quick-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-bottom: 8px;
+}
+
+.preset-chip {
+  background: rgba(56, 189, 248, 0.1);
+  border: 1px solid rgba(56, 189, 248, 0.3);
+  color: #bae6fd;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-family: inherit;
+  padding: 3px 8px;
+  cursor: pointer;
+}
+
+.preset-chip:hover {
+  background: rgba(56, 189, 248, 0.22);
+  border-color: var(--accent);
+}
+
+.model-presets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 4px;
+}
+
+.chat-messages {
+  max-height: 230px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  margin-bottom: 8px;
+}
+
+.chat-bubble {
+  padding: 8px 10px;
+  border-radius: 9px;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.chat-bubble.user {
+  background: rgba(56, 189, 248, 0.16);
+  border: 1px solid rgba(56, 189, 248, 0.3);
+  color: #e0f2fe;
+  align-self: flex-end;
+  max-width: 92%;
+}
+
+.chat-bubble.assistant {
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  color: #e2e8f0;
+  align-self: flex-start;
+  width: 100%;
+}
+
+.chat-suggested-locs {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  margin-top: 7px;
+}
+
+.chat-loc-pill {
+  background: rgba(167, 139, 250, 0.13);
+  border: 1px solid rgba(167, 139, 250, 0.38);
+  border-radius: 7px;
+  padding: 5px 8px;
+  color: #ede9fe;
+  font-size: 11px;
+  text-align: left;
+  cursor: pointer;
+  font-family: inherit;
+}
+
+.chat-loc-pill:hover {
+  background: rgba(167, 139, 250, 0.24);
+  border-color: var(--ai);
+}
+
+.chat-input-row {
+  display: flex;
+  gap: 6px;
+}
+
+.chat-input-row input {
+  flex: 1;
+  min-width: 0;
+  background: var(--bg);
+  border: 1px solid var(--border-strong);
+  border-radius: 8px;
+  color: var(--text);
+  font-family: inherit;
+  font-size: 12px;
+  padding: 7px 10px;
+  outline: none;
+}
+
+.chat-input-row input:focus {
+  border-color: var(--ai);
+}
+
+/* Training Memory Modal */
+.modal-wide {
+  max-width: 580px;
+}
+
+.training-stats-bar {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 8px;
+  margin-bottom: 12px;
+}
+
+.t-stat {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px;
+  text-align: center;
+}
+
+.t-stat strong {
+  display: block;
+  font-size: 16px;
+  font-family: var(--mono);
+}
+
+.t-stat span {
+  font-size: 10px;
+  color: var(--text-muted);
+  text-transform: uppercase;
+}
+
+.training-entries-list {
+  list-style: none;
+  max-height: 310px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.training-entry-row {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px 10px;
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 11.5px;
+  line-height: 1.4;
+}
+
 .detail-card {
   background: rgba(7, 11, 20, 0.72);
   border: 1px solid var(--border);
