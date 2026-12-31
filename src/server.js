@@ -212,6 +212,7 @@ export function createApp(options = {}) {
     const providers = Object.values(VISION_PROVIDERS).filter((p) => allowOllama || p.id !== 'ollama');
     res.json({
       providers,
+      freeModeAlwaysAvailable: true,
       requiresAccessCode: Boolean(String(process.env.APP_ACCESS_CODE || '').trim()),
       envConfiguredProvider: envProvider
         ? {
@@ -536,6 +537,8 @@ export function createApp(options = {}) {
       const vision = await runForensicVisualPipeline({
         primaryImage,
         extraImages: extraFiles.map((f) => ({ buffer: f.buffer, mimeType: f.mimetype || 'image/jpeg' })),
+        filename: primary?.originalname || context?.filename || 'photo.jpg',
+        ocrText: context?.localVisual?.ocrText || req.body?.ocrText || '',
         contextMetadata: context,
         overrideConfig: override,
         analysisDepth,
@@ -648,7 +651,7 @@ export function createApp(options = {}) {
         let exifVsAiDistanceKm = null;
         let locationSource = meta.hasLocation ? 'exif' : 'none';
 
-        const shouldRunVision = Boolean(activeProvider) && (
+        const shouldRunVision = (
           visualScan === 'always' || (visualScan === 'auto' && !meta.hasLocation)
         );
 
@@ -666,6 +669,8 @@ export function createApp(options = {}) {
             vision = await runForensicVisualPipeline({
               primaryImage: { buffer: file.buffer, mimeType: file.mimetype || 'image/jpeg' },
               extraImages: extraFiles.map((f) => ({ buffer: f.buffer, mimeType: f.mimetype || 'image/jpeg' })),
+              filename: meta.filename,
+              ocrText: localVisual?.ocrText || '',
               contextMetadata: nonGpsContext,
               overrideConfig: visionOverride,
               analysisDepth,

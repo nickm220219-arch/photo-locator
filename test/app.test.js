@@ -1491,3 +1491,100 @@ test('shares collective training across ALL users and passively learns street-le
     await fs.rm(tempDir, { recursive: true, force: true });
   }
 });
+
+test('works 100% free with ZERO AI subscription (explicit free mode AND automatic fallback on 429 quota error)', async () => {
+  const tempDir = path.join(os.tmpdir(), `geoforensics-free-${Date.now()}-${Math.random().toString(36).slice(2)}`);
+  const trainingPath = path.join(tempDir, 'training-memory.enc');
+  const passivePath = path.join(tempDir, 'passive-knowledge.enc');
+
+  const mockOpenWebFetch = async (url) => {
+    if (url.includes('photon.komoot.io')) {
+      return {
+        ok: true,
+        async json() {
+          return {
+            type: 'FeatureCollection',
+            features: [{
+              type: 'Feature',
+              geometry: { coordinates: [0.0545, 51.6431] },
+              properties: { name: "Sainsbury's", street: 'Old Station Road', city: 'Loughton', postcode: 'IG10 4PE', country: 'United Kingdom', countrycode: 'GB', osm_key: 'shop' }
+            }]
+          };
+        }
+      };
+    }
+    if (url.includes('en.wikipedia.org')) {
+      return {
+        ok: true,
+        async json() {
+          return {
+            query: {
+              search: [{ title: 'Loughton', snippet: 'Loughton is a town in Essex with postcode IG10.' }]
+            }
+          };
+        }
+      };
+    }
+    return { ok: true, async json() { return {}; } };
+  };
+
+  try {
+    const img = { buffer: createStrippedJpeg(64, 64, [240, 110, 10]), mimeType: 'image/jpeg' };
+
+    // 1. Explicit zero-subscription Free Mode (NO API key!)
+    const freeScan = await runForensicVisualPipeline({
+      primaryImage: img,
+      filename: 'sainsburys-loughton-IG10-4PE.jpg',
+      ocrText: "Sainsbury's IG10 4PE Old Station Road",
+      overrideConfig: { provider: 'free' },
+      trainingStorePath: trainingPath,
+      passiveKnowledgePath: passivePath,
+      groundingFetchImpl: mockOpenWebFetch
+    });
+
+    assert.equal(freeScan.freeMode, true);
+    assert.equal(freeScan.provider, 'free');
+    assert.ok(freeScan.matchedBrands.some((b) => b.id === 'sainsburys'));
+    assert.ok(freeScan.candidates.length >= 1);
+    assert.ok(Math.abs(freeScan.candidates[0].lat - 51.6431) < 0.01);
+    assert.match(freeScan.candidates[0].streetViewUrl, /google\.com\/maps\/@\?api=1&map_action=pano/);
+
+    // 2. Automatic graceful fallback when Gemini returns 429 Quota Exceeded!
+    const mock429QuotaFail = async () => ({
+      ok: false,
+      status: 429,
+      async json() { return { error: { message: 'Quota exceeded for quota metric' } }; }
+    });
+
+    const fallbackScan = await runForensicVisualPipeline({
+      primaryImage: img,
+      filename: 'sainsburys-loughton.jpg',
+      ocrText: "Sainsbury's Loughton IG10 4PE",
+      overrideConfig: { provider: 'gemini', apiKey: 'exhausted-key' },
+      trainingStorePath: trainingPath,
+      passiveKnowledgePath: passivePath,
+      fetchImpl: mock429QuotaFail,
+      groundingFetchImpl: mockOpenWebFetch
+    });
+    assert.equal(fallbackScan.freeMode, true);
+    assert.match(fallbackScan.fallbackReason || '', /quota|429/i);
+    assert.ok(fallbackScan.candidates.length >= 1);
+
+    // 3. Free Always-On Chat with ZERO subscription + fallback on 429!
+    const freeChat = await chatResearchWithLightGemini({
+      message: "How do I tell UK vs Ireland apart, and check Sainsbury's IG10 4PE?",
+      overrideConfig: { provider: 'gemini', apiKey: 'exhausted-key' },
+      trainingStorePath: trainingPath,
+      passiveKnowledgePath: passivePath,
+      fetchImpl: mock429QuotaFail,
+      groundingFetchImpl: mockOpenWebFetch
+    });
+    assert.equal(freeChat.freeMode, true);
+    assert.equal(freeChat.model, 'open-web-forensics-free');
+    assert.match(freeChat.reply, /UK vs Ireland|Penneys|IG10/i);
+    assert.ok(freeChat.suggestedLocations.length >= 1);
+    assert.ok(freeChat.webHits.some((w) => w.type === 'osm'));
+  } finally {
+    await fs.rm(tempDir, { recursive: true, force: true });
+  }
+});

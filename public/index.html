@@ -398,7 +398,7 @@
         <button id="close-vision-modal" class="btn btn-ghost btn-xs" aria-label="Close settings">✕</button>
       </div>
       <p class="modal-desc">
-        Configure forensic visual analysis (UK &amp; global store logos, sun/moon, bricks, sockets, signs, and live OpenStreetMap pinpointing). Your photos, reports, and chats are encrypted at rest (AES-256-GCM) and private to your browser session.
+        Works <strong>100% free with zero paid subscription</strong>: use the built-in <strong>Free Open-Web Engine</strong> (no key required), a free-tier Google Gemini key, or free offline Ollama. If any cloud quota runs out, Free Mode activates automatically.
       </p>
       <div class="modal-fields">
         <label class="field hidden" id="vision-access-code-field">
@@ -406,12 +406,13 @@
           <input id="vision-access-code" type="password" placeholder="Enter shared server access code" autocomplete="off" />
         </label>
         <label class="field">
-          <span>Provider</span>
+          <span>Provider (No Paid Subscription Needed!)</span>
           <select id="vision-provider-select">
-            <option value="gemini">Google Gemini Vision (Recommended)</option>
+            <option value="gemini">Google Gemini Vision (Free Tier API Key — $0/mo)</option>
+            <option value="free">⚡ Free Built-In Open-Web Engine ($0 — No API Key Needed)</option>
+            <option value="ollama">Ollama (100% Free Local Offline AI)</option>
             <option value="openai">OpenAI Vision (GPT-4o / GPT-4o-mini)</option>
             <option value="openrouter">OpenRouter (Multi-Model)</option>
-            <option value="ollama">Ollama (Local Offline Vision)</option>
           </select>
         </label>
         <label class="field" id="vision-key-field">

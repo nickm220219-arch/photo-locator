@@ -2,6 +2,7 @@ const VISION_STORAGE_KEY = 'ipl_vision_settings_v2';
 
 const PROVIDER_DEFAULTS = {
   gemini: { label: 'Gemini', model: 'gemini-3-flash-preview', requiresKey: true, baseUrl: '' },
+  free: { label: 'Free Mode ($0)', model: 'open-web-forensics-free', requiresKey: false, baseUrl: '' },
   openai: { label: 'OpenAI', model: 'gpt-4o-mini', requiresKey: true, baseUrl: '' },
   openrouter: { label: 'OpenRouter', model: 'google/gemini-2.5-flash', requiresKey: true, baseUrl: '' },
   ollama: { label: 'Ollama', model: 'llama3.2-vision', requiresKey: false, baseUrl: 'http://127.0.0.1:11434' }
@@ -79,6 +80,17 @@ function saveVisionSettings() {
 function getActiveVisionConfig() {
   const s = state.visionSettings;
   const spec = PROVIDER_DEFAULTS[s.provider];
+  if (s.provider === 'free') {
+    return {
+      provider: 'free',
+      label: 'Free Mode ($0)',
+      apiKey: '',
+      model: 'open-web-forensics-free',
+      baseUrl: '',
+      depth: 'fast',
+      alwaysScan: s.alwaysScan
+    };
+  }
   if (spec && (!spec.requiresKey || s.apiKey.trim())) {
     return {
       provider: s.provider,
@@ -101,7 +113,16 @@ function getActiveVisionConfig() {
       alwaysScan: s.alwaysScan
     };
   }
-  return null;
+  // Always available even with zero API keys or subscriptions!
+  return {
+    provider: 'free',
+    label: 'Free Mode ($0)',
+    apiKey: '',
+    model: 'open-web-forensics-free',
+    baseUrl: '',
+    depth: 'fast',
+    alwaysScan: s.alwaysScan
+  };
 }
 
 function buildAccessHeaders() {
@@ -118,9 +139,15 @@ function buildVisionHeaders(override = null) {
     baseHeaders['x-access-code'] = override.accessCode;
   }
   if (!override) {
+    if (state.visionSettings.provider === 'free') {
+      return { ...baseHeaders, 'x-vision-provider': 'free' };
+    }
     const hasCustomBrowserConfig = Boolean(state.visionSettings.apiKey.trim()) || state.visionSettings.provider === 'ollama';
     if (!hasCustomBrowserConfig && state.envVisionProvider) {
       return baseHeaders;
+    }
+    if (!hasCustomBrowserConfig && !state.envVisionProvider) {
+      return { ...baseHeaders, 'x-vision-provider': 'free' };
     }
   }
   const cfg = override || state.visionSettings;

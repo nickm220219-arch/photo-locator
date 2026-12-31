@@ -20,6 +20,10 @@ import {
   formatPassiveKnowledgeForPrompt,
   buildGoogleStreetViewUrl
 } from './passive-learner.js';
+import {
+  runFreeOpenWebLocator,
+  runFreeOpenWebChat
+} from './free-engine.js';
 import { validateOllamaBaseUrl } from './security.js';
 import {
   BRAND_FORENSIC_PROMPT_BLOCK,
@@ -726,6 +730,8 @@ function ensureDiverseAlternatives(candidates = [], similarLocations = []) {
 export async function runForensicVisualPipeline({
   primaryImage,
   extraImages = [],
+  filename = 'photo.jpg',
+  ocrText = '',
   contextMetadata = {},
   overrideConfig = {},
   analysisDepth = 'deep',
@@ -735,9 +741,20 @@ export async function runForensicVisualPipeline({
   groundingFetchImpl = fetch
 }) {
   const startedAt = Date.now();
-  const config = detectConfiguredProvider(overrideConfig);
-  if (!config) {
-    throw new Error('No AI Vision provider configured. Open AI Vision Settings to add a Gemini, OpenAI, OpenRouter, or local Ollama model.');
+  const explicitFree = String(overrideConfig?.provider || '').trim().toLowerCase() === 'free';
+  const config = explicitFree ? null : detectConfiguredProvider(overrideConfig);
+
+  // Zero-subscription Free Open-Web Mode: works with NO API key and NO paid subscription!
+  if (explicitFree || !config) {
+    return runFreeOpenWebLocator({
+      filename,
+      contextMetadata,
+      ocrText: ocrText || contextMetadata?.localVisual?.ocrText || '',
+      trainingStorePath,
+      passiveKnowledgePath,
+      fallbackReason: explicitFree ? null : 'No paid AI key set — using built-in Free Open-Web Engine',
+      fetchImpl: groundingFetchImpl
+    });
   }
 
   const allImages = [
@@ -755,20 +772,37 @@ export async function runForensicVisualPipeline({
   }, 4, trainingStorePath);
   const initialLessonsBlock = formatTrainingLessonsForPrompt(initialLessons);
 
-  // Stage 1: Multi-frame Forensic Pass 1
+  // Stage 1: Multi-frame Forensic Pass 1 (auto-falls back to Free Open-Web Engine on quota/429/billing/auth errors!)
   const pass1BasePrompt = buildUserContextPrompt(contextMetadata, allImages.length);
   const pass1Prompt = initialLessonsBlock
     ? `${pass1BasePrompt}\n\n${initialLessonsBlock}`
     : pass1BasePrompt;
 
-  const pass1Call = await callVisionModel({
-    images: allImages,
-    systemPrompt: VISION_SYSTEM_PROMPT,
-    userPrompt: pass1Prompt,
-    config,
-    thinkingBudget: analysisDepth === 'fast' ? 256 : 768,
-    fetchImpl
-  });
+  let pass1Call;
+  try {
+    pass1Call = await callVisionModel({
+      images: allImages,
+      systemPrompt: VISION_SYSTEM_PROMPT,
+      userPrompt: pass1Prompt,
+      config,
+      thinkingBudget: analysisDepth === 'fast' ? 256 : 768,
+      fetchImpl
+    });
+  } catch (err) {
+    const msg = String(err?.message || '');
+    if (/429|401|403|404|503|quota|billing|rate|api key|not found|exhausted|timeout|fetch/i.test(msg)) {
+      return runFreeOpenWebLocator({
+        filename,
+        contextMetadata,
+        ocrText: ocrText || contextMetadata?.localVisual?.ocrText || '',
+        trainingStorePath,
+        passiveKnowledgePath,
+        fallbackReason: `Cloud AI unavailable (${msg.slice(0, 80)})`,
+        fetchImpl: groundingFetchImpl
+      });
+    }
+    throw err;
+  }
 
   const pass1Parsed = parseVisionResponse(pass1Call.rawText);
 
@@ -1040,10 +1074,18 @@ export async function chatResearchWithLightGemini({
   const userMsg = String(message || '').trim();
   if (!userMsg) throw new Error('Please enter a message or question.');
 
-  // Prefer Light Gemini (`gemini-3.5-flash-lite`) for fast conversational research!
-  const baseConfig = detectConfiguredProvider(overrideConfig);
-  if (!baseConfig) {
-    throw new Error('No AI Vision provider configured.');
+  // Prefer Light Gemini (`gemini-3.5-flash-lite`) when configured, OR seamlessly run Free Open-Web Chat with zero subscription!
+  const explicitFree = String(overrideConfig?.provider || '').trim().toLowerCase() === 'free';
+  const baseConfig = explicitFree ? null : detectConfiguredProvider(overrideConfig);
+  if (explicitFree || !baseConfig) {
+    return runFreeOpenWebChat({
+      message: userMsg,
+      photoAnalysis,
+      trainingStorePath,
+      passiveKnowledgePath,
+      fallbackReason: explicitFree ? null : 'No paid AI key set — running Free Open-Web Chat',
+      fetchImpl: groundingFetchImpl
+    });
   }
   const lightConfig = baseConfig.provider === 'gemini'
     ? { ...baseConfig, model: overrideConfig?.lightModel || LIGHT_GEMINI_MODEL }
@@ -1091,14 +1133,30 @@ export async function chatResearchWithLightGemini({
   ].filter(Boolean).join('\n\n');
 
   const images = photoImage?.buffer ? [photoImage] : [];
-  const callRes = await callVisionModel({
-    images,
-    systemPrompt: LIGHT_CHAT_SYSTEM_PROMPT,
-    userPrompt: contextLines,
-    config: lightConfig,
-    thinkingBudget: 256,
-    fetchImpl
-  });
+  let callRes;
+  try {
+    callRes = await callVisionModel({
+      images,
+      systemPrompt: LIGHT_CHAT_SYSTEM_PROMPT,
+      userPrompt: contextLines,
+      config: lightConfig,
+      thinkingBudget: 256,
+      fetchImpl
+    });
+  } catch (err) {
+    const msg = String(err?.message || '');
+    if (/429|401|403|404|503|quota|billing|rate|api key|not found|exhausted|timeout|fetch/i.test(msg)) {
+      return runFreeOpenWebChat({
+        message: userMsg,
+        photoAnalysis,
+        trainingStorePath,
+        passiveKnowledgePath,
+        fallbackReason: `Cloud AI unavailable (${msg.slice(0, 80)})`,
+        fetchImpl: groundingFetchImpl
+      });
+    }
+    throw err;
+  }
 
   let parsed;
   try {
@@ -1190,9 +1248,17 @@ export async function chatResearchWithLightGemini({
 }
 
 export async function testVisionConnection(overrideConfig = {}, fetchImpl = fetch) {
+  if (String(overrideConfig?.provider || '').trim().toLowerCase() === 'free') {
+    return {
+      ok: true,
+      provider: 'free',
+      model: 'open-web-forensics-free',
+      message: 'Free Open-Web Engine ready ($0 forever — zero API key or subscription required).'
+    };
+  }
   const config = detectConfiguredProvider(overrideConfig);
   if (!config) {
-    return { ok: false, error: 'No API key or provider configured.' };
+    return { ok: false, error: 'No API key configured (Free Open-Web Mode still works automatically with zero subscription!).' };
   }
 
   try {
