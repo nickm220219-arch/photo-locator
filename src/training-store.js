@@ -10,7 +10,10 @@ const MAX_ENTRIES = 250;
 let fallbackMemory = [];
 
 function resolveStorePath(customPath) {
-  return customPath || process.env.TRAINING_DATA_PATH || DEFAULT_STORE_PATH;
+  if (customPath) return customPath;
+  if (process.env.TRAINING_DATA_PATH) return process.env.TRAINING_DATA_PATH;
+  if (process.env.DATA_DIR) return path.join(process.env.DATA_DIR, 'training-memory.json');
+  return DEFAULT_STORE_PATH;
 }
 
 function tokenize(str) {

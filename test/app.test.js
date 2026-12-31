@@ -36,6 +36,7 @@ import {
   deleteTrainingEntry,
   retrieveRelevantTrainingMemory
 } from '../src/training-store.js';
+import { createStorageVault } from '../src/storage-vault.js';
 import { createApp } from '../src/server.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -444,7 +445,8 @@ test('parses and calls AI Vision providers (Gemini, OpenAI, Ollama) with mocked 
 });
 
 test('end-to-end HTTP API extracts & reverse-geocodes 4 samples + astronomy, clues, and vision config', async () => {
-  const app = createApp();
+  const tempDataDir = path.join(os.tmpdir(), `geoforensics-e2e-${Date.now()}-${Math.random().toString(36).slice(2)}`);
+  const app = createApp({ dataDir: tempDataDir });
   const server = await new Promise((resolve) => {
     const s = app.listen(0, '127.0.0.1', () => resolve(s));
   });
@@ -538,6 +540,7 @@ test('end-to-end HTTP API extracts & reverse-geocodes 4 samples + astronomy, clu
     assert.equal(search.results[0].countryCode, 'GB');
   } finally {
     await new Promise((resolve) => server.close(resolve));
+    await fs.rm(tempDataDir, { recursive: true, force: true });
   }
 });
 
@@ -558,7 +561,8 @@ test('enforces cloud SSRF protection, security headers, scan rate limits, and op
 
   // 3. Scan rate limit + user-supplied API key bypass + APP_ACCESS_CODE gate
   const prevCode = process.env.APP_ACCESS_CODE;
-  const app = createApp({ scanRateLimitMax: 2, rateWindowMs: 60000 });
+  const tempSecDir = path.join(os.tmpdir(), `geoforensics-sec-${Date.now()}-${Math.random().toString(36).slice(2)}`);
+  const app = createApp({ scanRateLimitMax: 2, rateWindowMs: 60000, dataDir: tempSecDir });
   const server = await new Promise((resolve) => {
     const s = app.listen(0, '127.0.0.1', () => resolve(s));
   });
@@ -609,6 +613,7 @@ test('enforces cloud SSRF protection, security headers, scan rate limits, and op
     if (prevCode === undefined) delete process.env.APP_ACCESS_CODE;
     else process.env.APP_ACCESS_CODE = prevCode;
     await new Promise((resolve) => server.close(resolve));
+    await fs.rm(tempSecDir, { recursive: true, force: true });
   }
 });
 
@@ -1152,5 +1157,107 @@ test('persists user training feedback, injects lessons into future scans, guaran
     assert.equal(directDel.count, 2);
   } finally {
     await fs.rm(tempTrainingPath, { force: true });
+  }
+});
+
+test('persists everything in Storage Vault (scans, stored photos, chats, searches, training, full backup export & delete)', async () => {
+  const tempVaultDir = path.join(os.tmpdir(), `geoforensics-vault-${Date.now()}-${Math.random().toString(36).slice(2)}`);
+  const app = createApp({ dataDir: tempVaultDir });
+  const server = await new Promise((resolve) => {
+    const s = app.listen(0, '127.0.0.1', () => resolve(s));
+  });
+  const baseUrl = `http://127.0.0.1:${server.address().port}`;
+
+  try {
+    // 1. Upload & analyze a JPEG -> automatically persisted in Storage Vault with stored media file
+    const jpegBuf = createJpegWithExif({
+      make: 'Apple',
+      model: 'iPhone 15 Pro',
+      latitude: 51.6431,
+      longitude: 0.0545,
+      dateTimeOriginal: '2026:06:15 12:00:00'
+    });
+    const form = new FormData();
+    form.append('photos', new Blob([jpegBuf], { type: 'image/jpeg' }), 'loughton-test.jpg');
+    form.append('visualScan', 'never');
+
+    const analyzeRes = await fetch(`${baseUrl}/api/analyze`, { method: 'POST', body: form });
+    assert.equal(analyzeRes.status, 200);
+    const analyzeBody = await analyzeRes.json();
+    const savedId = analyzeBody.results[0].storageId;
+    const mediaUrl = analyzeBody.results[0].mediaUrl;
+    assert.ok(savedId, 'Analyze response must include storageId');
+    assert.equal(mediaUrl, `/api/storage/media/${savedId}`);
+
+    // 2. Stored image bytes are retrievable from /api/storage/media/:id
+    const mediaRes = await fetch(`${baseUrl}${mediaUrl}`);
+    assert.equal(mediaRes.status, 200);
+    assert.match(mediaRes.headers.get('content-type') || '', /image\/jpeg/);
+    const mediaBytes = Buffer.from(await mediaRes.arrayBuffer());
+    assert.equal(mediaBytes.length, jpegBuf.length);
+
+    // 3. Training feedback with storageId links verdict onto saved scan
+    const fbRes = await fetch(`${baseUrl}/api/training/feedback`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        verdict: 'correct',
+        storageId: savedId,
+        filename: 'loughton-test.jpg',
+        predictedPlace: 'Loughton, Essex',
+        predictedCountryCode: 'GB',
+        predictedLat: 51.6431,
+        predictedLon: 0.0545,
+        actualLat: 51.6431,
+        actualLon: 0.0545
+      })
+    });
+    assert.equal(fbRes.status, 200);
+
+    // 4. Append a Light Gemini chat turn directly via vault and confirm persistence across fetches
+    const vault = createStorageVault(tempVaultDir);
+    await vault.appendChatTurn(
+      savedId,
+      { role: 'user', text: 'Is this Loughton Old Station Road?' },
+      { role: 'assistant', text: 'Yes, coordinates match Loughton, Essex.', suggestedLocations: [] }
+    );
+
+    // 5. Coordinate search is saved in searches history
+    const coordSearchRes = await fetch(`${baseUrl}/api/search?q=${encodeURIComponent('51.6431, 0.0545')}`);
+    assert.equal(coordSearchRes.status, 200);
+
+    // 6. Inspect full scan record, summary, and full JSON backup export
+    const scanRec = await fetch(`${baseUrl}/api/storage/scans/${encodeURIComponent(savedId)}`).then((r) => r.json());
+    assert.equal(scanRec.id, savedId);
+    assert.equal(scanRec.feedbackVerdict, 'correct');
+    assert.equal(scanRec.chatHistory.length, 2);
+
+    const summary = await fetch(`${baseUrl}/api/storage/summary`).then((r) => r.json());
+    assert.equal(summary.totalScans, 1);
+    assert.equal(summary.totalChatMessages, 2);
+    assert.equal(summary.totalTrainingLessons, 1);
+    assert.equal(summary.totalSearches, 1);
+    assert.ok(summary.diskBytes > 0);
+
+    const backupRes = await fetch(`${baseUrl}/api/storage/export`);
+    assert.equal(backupRes.status, 200);
+    const backup = await backupRes.json();
+    assert.equal(backup.counts.scans, 1);
+    assert.equal(backup.counts.searches, 1);
+    assert.equal(backup.counts.trainingLessons, 1);
+    assert.equal(backup.scans[0].chatHistory.length, 2);
+
+    // 7. Delete saved scan permanently -> removes scan record AND stored image file
+    const delRes = await fetch(`${baseUrl}/api/storage/scans/${encodeURIComponent(savedId)}`, { method: 'DELETE' });
+    assert.equal(delRes.status, 200);
+    const delBody = await delRes.json();
+    assert.equal(delBody.ok, true);
+    assert.equal(delBody.summary.totalScans, 0);
+
+    const goneMedia = await fetch(`${baseUrl}${mediaUrl}`);
+    assert.equal(goneMedia.status, 404);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    await fs.rm(tempVaultDir, { recursive: true, force: true });
   }
 });

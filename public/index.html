@@ -24,7 +24,7 @@
           <h1>GeoForensics Studio</h1>
           <span class="version-chip">HD v3</span>
         </div>
-        <span class="privacy-pill">1:1 Anti-Blur Zoom • UK &amp; Global Store Logos • OSM Pinpointing</span>
+        <span class="privacy-pill">Persistent Storage Vault • 1:1 Anti-Blur Zoom • UK &amp; Global Store Logos</span>
       </div>
     </div>
 
@@ -43,6 +43,9 @@
     </form>
 
     <div class="header-actions">
+      <button id="storage-modal-btn" class="btn btn-secondary btn-sm" title="Browse all saved scans, chats, searches &amp; download full backup">
+        🗄️ Storage: <span id="storage-count">0</span>
+      </button>
       <button id="training-modal-btn" class="btn btn-secondary btn-sm" title="View & manage user-trained location lessons">
         🎓 Trained: <span id="training-count">0</span>
       </button>
@@ -204,6 +207,31 @@
     </section>
   </main>
 
+  <!-- Persistent Storage Vault Modal -->
+  <div id="storage-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="storage-modal-title">
+    <div class="modal-card modal-wide">
+      <div class="modal-header">
+        <h2 id="storage-modal-title">🗄️ Persistent Storage Vault</h2>
+        <button id="close-storage-modal" class="btn btn-ghost btn-xs" aria-label="Close storage vault">✕</button>
+      </div>
+      <p class="modal-desc">
+        Everything you scan, every Light Gemini research chat, every manual location search, and every training lesson is automatically saved here. Reload any past photo onto the map or download a full JSON backup anytime.
+      </p>
+      <div id="storage-stats-bar" class="storage-stats-bar"></div>
+      <div class="storage-toolbar">
+        <input id="storage-search-input" type="text" placeholder="Filter saved scans by filename, town, country, or store brand..." autocomplete="off" />
+        <button id="storage-restore-all-btn" class="btn btn-secondary btn-sm" type="button">Load to Map</button>
+        <button id="storage-backup-btn" class="btn btn-primary btn-sm" type="button">⬇ Full Backup</button>
+      </div>
+      <div class="storage-subtabs">
+        <button id="vault-tab-scans" class="preset-chip active" type="button">Saved Scans &amp; Chats</button>
+        <button id="vault-tab-searches" class="preset-chip" type="button">Saved Searches</button>
+        <button id="storage-clear-btn" class="btn btn-ghost btn-xs" type="button" style="margin-left:auto;color:#fca5a5;">Clear Saved Scans</button>
+      </div>
+      <ul id="storage-entries-list" class="storage-entries-list"></ul>
+    </div>
+  </div>
+
   <!-- Training Memory Modal -->
   <div id="training-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="training-modal-title">
     <div class="modal-card modal-wide">
@@ -234,7 +262,7 @@
         <button id="close-vision-modal" class="btn btn-ghost btn-xs" aria-label="Close settings">✕</button>
       </div>
       <p class="modal-desc">
-        Configure forensic visual analysis (UK &amp; global store logos, sun/moon, bricks, sockets, signs, and live OpenStreetMap pinpointing). Media is processed strictly in-memory and never stored on disk.
+        Configure forensic visual analysis (UK &amp; global store logos, sun/moon, bricks, sockets, signs, and live OpenStreetMap pinpointing). All scans, chats, and lessons are stored in your Storage Vault and can be exported or deleted anytime.
       </p>
       <div class="modal-fields">
         <label class="field hidden" id="vision-access-code-field">

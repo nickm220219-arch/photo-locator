@@ -20,6 +20,8 @@ const state = {
   envVisionProvider: null,
   requiresAccessCode: false,
   trainingStats: { total: 0, correct: 0, imprecise: 0, wrong: 0, entries: [] },
+  storageSummary: { totalScans: 0, totalChatMessages: 0, totalSearches: 0, totalTrainingLessons: 0, diskBytes: 0, recentScans: [], recentSearches: [] },
+  vaultTab: 'scans',
   visionSettings: loadVisionSettings()
 };
 
@@ -40,7 +42,7 @@ function loadVisionSettings() {
     const parsed = JSON.parse(raw);
     const provider = parsed.provider || 'gemini';
     let model = parsed.model || PROVIDER_DEFAULTS[provider]?.model || 'gemini-3-flash-preview';
-    if (provider === 'gemini' && (model === 'gemini-2.5-flash' || model === 'gemini-3.5-flash-lite')) {
+    if (provider === 'gemini' && model === 'gemini-2.5-flash') {
       model = 'gemini-3-flash-preview';
     }
     return {
@@ -151,11 +153,23 @@ const searchResultsList = document.getElementById('search-results-list');
 const searchResultsTitle = document.getElementById('search-results-title');
 const closeSearchDrawer = document.getElementById('close-search-drawer');
 
-// Lightbox & Training Modal
+// Lightbox, Storage Vault & Training Modals
 const lightboxModal = document.getElementById('lightbox-modal');
 const lightboxImg = document.getElementById('lightbox-img');
 const lightboxCaption = document.getElementById('lightbox-caption');
 const closeLightboxBtn = document.getElementById('close-lightbox-btn');
+const storageModalBtn = document.getElementById('storage-modal-btn');
+const storageCountEl = document.getElementById('storage-count');
+const storageModal = document.getElementById('storage-modal');
+const closeStorageModal = document.getElementById('close-storage-modal');
+const storageStatsBar = document.getElementById('storage-stats-bar');
+const storageSearchInput = document.getElementById('storage-search-input');
+const storageRestoreAllBtn = document.getElementById('storage-restore-all-btn');
+const storageBackupBtn = document.getElementById('storage-backup-btn');
+const storageClearBtn = document.getElementById('storage-clear-btn');
+const vaultTabScans = document.getElementById('vault-tab-scans');
+const vaultTabSearches = document.getElementById('vault-tab-searches');
+const storageEntriesList = document.getElementById('storage-entries-list');
 const trainingModalBtn = document.getElementById('training-modal-btn');
 const trainingCountEl = document.getElementById('training-count');
 const trainingModal = document.getElementById('training-modal');
@@ -823,7 +837,7 @@ function renderList() {
     const li = document.createElement('li');
     li.className = `photo-card${item.id === state.selectedId ? ' selected' : ''}`;
 
-    const previewSrc = item.previewUrl || d.thumbnailDataUrl;
+    const previewSrc = item.previewUrl || d.mediaUrl || d.thumbnailDataUrl;
     const addr = d.address;
     const topCand = d.vision?.candidates?.[0];
     let badgeHtml = `<span class="badge badge-warn">No GPS</span><span>${escapeHtml(d.camera?.model || formatBytes(d.sizeBytes))}</span>`;
@@ -941,7 +955,7 @@ function renderInspector() {
   refreshSimilarMarkers(item);
 
   const d = item.data;
-  const previewSrc = item.previewUrl || d.thumbnailDataUrl;
+  const previewSrc = item.previewUrl || d.mediaUrl || d.thumbnailDataUrl;
   const addr = d.address;
   const cam = d.camera || {};
   const ts = d.timestamp || {};
@@ -1564,6 +1578,7 @@ async function submitTrainingFeedback(item, verdict, actualPlace, userNote) {
       headers: { 'Content-Type': 'application/json', ...buildAccessHeaders() },
       body: JSON.stringify({
         verdict,
+        storageId: item.storageId || d.storageId || null,
         filename: d.filename,
         predictedPlace: activeCand?.placeName || d.address?.displayName || null,
         predictedCountry: activeCand?.country || d.address?.country || null,
@@ -1590,6 +1605,7 @@ async function submitTrainingFeedback(item, verdict, actualPlace, userNote) {
       : (verdict === 'correct' ? 'Confirmed as accurate in training memory!' : 'Recorded feedback in training memory!');
     item.feedbackMessage = `✓ ${savedLoc}`;
     renderInspector();
+    fetchStorageSummary();
     showStatus(`Training saved (${payload.stats.total} total lessons). Future scans will apply this lesson!`, 'success');
 
     // If user gave a corrected place and it geocoded cleanly, jump the map to their true spot!
@@ -1623,6 +1639,9 @@ async function sendLightGeminiChat(item, userMessage) {
     if (uploadBlob) {
       form.append('photo', uploadBlob, item.data.filename);
     }
+    if (item.storageId || item.data.storageId) {
+      form.append('storageId', item.storageId || item.data.storageId);
+    }
     form.append('message', userMessage);
     form.append('history', JSON.stringify(item.chatHistory.slice(-6).map((m) => ({ role: m.role, text: m.text }))));
     form.append('photoAnalysis', JSON.stringify(item.data.vision || {}));
@@ -1645,6 +1664,7 @@ async function sendLightGeminiChat(item, userMessage) {
 
     const chatBox = document.getElementById('chat-messages');
     if (chatBox) chatBox.scrollTop = chatBox.scrollHeight;
+    fetchStorageSummary();
 
     showStatus(`Light Gemini researched ${payload.webHits?.length || 0} web/OSM matches in ${(payload.durationMs / 1000).toFixed(1)}s.`, 'success');
   } catch (err) {
@@ -1669,10 +1689,16 @@ async function runDeepVisualScan(item) {
 
   try {
     const form = new FormData();
-    // Prefer original lossless file over re-encoded blob unless oversized or video
+    // Prefer original lossless file over re-encoded blob unless oversized or video; fall back to server storageId for restored items!
     const uploadBlob = item.resizedBlob || item.file;
-    if (!uploadBlob) throw new Error('Source image data is no longer available.');
-    form.append('photo', uploadBlob, item.data.filename);
+    const savedId = item.storageId || item.data.storageId || null;
+    if (!uploadBlob && !savedId) throw new Error('Source image data is no longer available.');
+    if (uploadBlob) {
+      form.append('photo', uploadBlob, item.data.filename);
+    }
+    if (savedId) {
+      form.append('storageId', savedId);
+    }
 
     for (const extra of (item.extraBlobs || [])) {
       form.append('extraFrames', extra, 'detail-crop.jpg');
@@ -1715,6 +1741,7 @@ async function runDeepVisualScan(item) {
     renderList();
     renderInspector();
     updateControls();
+    fetchStorageSummary();
 
     const elapsedSec = ((performance.now() - t0) / 1000).toFixed(1);
     const top = payload.vision?.candidates?.[0];
@@ -1755,9 +1782,11 @@ function selectItem(id, panToMap = true) {
 }
 
 function cleanupItemPreviews(item) {
-  if (item.previewUrl) URL.revokeObjectURL(item.previewUrl);
+  if (item.previewUrl && item.previewUrl.startsWith('blob:')) URL.revokeObjectURL(item.previewUrl);
   if (Array.isArray(item.framePreviews)) {
-    item.framePreviews.forEach((u) => URL.revokeObjectURL(u));
+    item.framePreviews.forEach((u) => {
+      if (u && u.startsWith('blob:')) URL.revokeObjectURL(u);
+    });
   }
 }
 
@@ -1874,9 +1903,10 @@ async function uploadFiles(files) {
       const s = prepped[idx];
       state.items.push({
         id,
+        storageId: data.storageId || null,
         data,
         file: s.file,
-        previewUrl: s.previewUrl,
+        previewUrl: s.previewUrl || data.mediaUrl || null,
         framePreviews: s.framePreviews,
         resizedBlob: s.resizedBlob,
         extraBlobs: s.extraBlobs,
@@ -1886,7 +1916,8 @@ async function uploadFiles(files) {
         shadowLine: null,
         aiCircle: null,
         pinNumber: null,
-        activeCandidateIdx: 0
+        activeCandidateIdx: 0,
+        chatHistory: []
       });
     });
 
@@ -1896,6 +1927,7 @@ async function uploadFiles(files) {
     renderInspector();
     updateControls();
     fitAllPins();
+    fetchStorageSummary();
 
     const elapsedSec = ((performance.now() - t0) / 1000).toFixed(1);
     const firstResult = payload.results[0];
@@ -2335,8 +2367,275 @@ document.addEventListener('keydown', (e) => {
     lightboxModal.classList.add('hidden');
     visionModal.classList.add('hidden');
     trainingModal.classList.add('hidden');
+    storageModal.classList.add('hidden');
   }
 });
+
+// Persistent Storage Vault helpers
+async function fetchStorageSummary() {
+  try {
+    const res = await fetch('/api/storage/summary', { headers: buildAccessHeaders() });
+    if (!res.ok) return null;
+    const data = await res.json();
+    state.storageSummary = data;
+    if (storageCountEl) storageCountEl.textContent = String(data.totalScans || 0);
+    return data;
+  } catch {
+    return null;
+  }
+}
+
+function hydrateSavedRecord(record) {
+  if (!record?.id || !record?.data) return null;
+  const existing = state.items.find((i) => i.storageId === record.id);
+  if (existing) {
+    existing.data = record.data;
+    existing.chatHistory = Array.isArray(record.chatHistory) ? record.chatHistory : existing.chatHistory || [];
+    existing.feedbackVerdict = record.feedbackVerdict || existing.feedbackVerdict || null;
+    return existing;
+  }
+  const id = state.nextId++;
+  const item = {
+    id,
+    storageId: record.id,
+    data: record.data,
+    file: null,
+    previewUrl: record.mediaUrl || record.data.mediaUrl || record.data.thumbnailDataUrl || null,
+    framePreviews: null,
+    resizedBlob: null,
+    extraBlobs: [],
+    marker: null,
+    bearingLine: null,
+    sunLine: null,
+    shadowLine: null,
+    aiCircle: null,
+    pinNumber: null,
+    activeCandidateIdx: 0,
+    chatHistory: Array.isArray(record.chatHistory) ? record.chatHistory : [],
+    feedbackVerdict: record.feedbackVerdict || null
+  };
+  state.items.push(item);
+  return item;
+}
+
+async function loadSavedScanIntoWorkspace(storageId, panToMap = true) {
+  try {
+    const res = await fetch(`/api/storage/scans/${encodeURIComponent(storageId)}`, { headers: buildAccessHeaders() });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const record = await res.json();
+    const item = hydrateSavedRecord(record);
+    if (!item) return null;
+    state.selectedId = item.id;
+    refreshPinMarkers();
+    renderList();
+    renderInspector();
+    updateControls();
+    if (panToMap) selectItem(item.id, true);
+    return item;
+  } catch (err) {
+    showStatus(`Could not load saved scan: ${err.message}`, 'error');
+    return null;
+  }
+}
+
+async function restoreSavedScansFromVault(limit = 12, quiet = true) {
+  const summary = await fetchStorageSummary();
+  const list = (summary?.recentScans || []).slice(0, limit);
+  if (list.length === 0) return;
+
+  const records = await Promise.all(list.map(async (s) => {
+    try {
+      const r = await fetch(`/api/storage/scans/${encodeURIComponent(s.id)}`, { headers: buildAccessHeaders() });
+      return r.ok ? r.json() : null;
+    } catch {
+      return null;
+    }
+  }));
+
+  let added = 0;
+  for (const rec of records) {
+    if (rec && hydrateSavedRecord(rec)) added++;
+  }
+  if (added > 0) {
+    if (!state.selectedId && state.items[0]) state.selectedId = state.items[0].id;
+    refreshPinMarkers();
+    renderList();
+    renderInspector();
+    updateControls();
+    fitAllPins();
+    if (!quiet) {
+      showStatus(`Loaded ${added} saved scan${added === 1 ? '' : 's'} & chat history from Storage Vault.`, 'success');
+    }
+  }
+}
+
+function renderStorageModal() {
+  const s = state.storageSummary || { totalScans: 0, totalChatMessages: 0, totalSearches: 0, totalTrainingLessons: 0, diskBytes: 0, recentScans: [], recentSearches: [] };
+  if (storageStatsBar) {
+    storageStatsBar.innerHTML = `
+      <div class="t-stat"><strong>${s.totalScans || 0}</strong><span>Scans</span></div>
+      <div class="t-stat"><strong style="color:#38bdf8;">${s.totalChatMessages || 0}</strong><span>Chat Msgs</span></div>
+      <div class="t-stat"><strong style="color:#34d399;">${s.totalTrainingLessons || 0}</strong><span>Trained</span></div>
+      <div class="t-stat"><strong style="color:#a78bfa;">${s.totalSearches || 0}</strong><span>Searches</span></div>
+      <div class="t-stat"><strong style="color:#fbbf24;">${formatBytes(s.diskBytes || 0)}</strong><span>Disk Used</span></div>
+    `;
+  }
+
+  vaultTabScans?.classList.toggle('active', state.vaultTab === 'scans');
+  vaultTabSearches?.classList.toggle('active', state.vaultTab === 'searches');
+
+  const q = (storageSearchInput?.value || '').trim().toLowerCase();
+  storageEntriesList.innerHTML = '';
+
+  if (state.vaultTab === 'searches') {
+    const searches = (s.recentSearches || []).filter((item) => !q || `${item.query} ${item.label}`.toLowerCase().includes(q));
+    if (searches.length === 0) {
+      storageEntriesList.innerHTML = '<li class="empty-state">No saved searches yet. Search any address, postcode, or coordinate in the top bar!</li>';
+      return;
+    }
+    for (const sr of searches) {
+      const li = document.createElement('li');
+      li.className = 'storage-entry-row';
+      li.innerHTML = `
+        <div class="storage-entry-left">
+          <div class="storage-entry-meta">
+            <div class="storage-entry-title">${escapeHtml(sr.flag || '🔍')} ${escapeHtml(sr.query)}</div>
+            <div class="storage-entry-sub">${escapeHtml(sr.label || '')} • ${new Date(sr.createdAt).toLocaleString()}</div>
+          </div>
+        </div>
+        <div class="storage-entry-actions">
+          ${sr.lat !== null && sr.lon !== null ? '<button type="button" class="btn btn-secondary btn-xs vault-jump-btn">Map</button>' : ''}
+          <button type="button" class="remove-btn" title="Delete search">✕</button>
+        </div>
+      `;
+      li.querySelector('.storage-entry-left')?.addEventListener('click', () => {
+        if (sr.lat !== null && sr.lon !== null) {
+          plotSearchPin(sr.lat, sr.lon, sr.query, sr.label || '');
+          storageModal.classList.add('hidden');
+        }
+      });
+      li.querySelector('.vault-jump-btn')?.addEventListener('click', () => {
+        plotSearchPin(sr.lat, sr.lon, sr.query, sr.label || '');
+        storageModal.classList.add('hidden');
+      });
+      li.querySelector('.remove-btn')?.addEventListener('click', async () => {
+        await fetch(`/api/storage/searches/${encodeURIComponent(sr.id)}`, { method: 'DELETE', headers: buildAccessHeaders() });
+        await fetchStorageSummary();
+        renderStorageModal();
+      });
+      storageEntriesList.appendChild(li);
+    }
+    return;
+  }
+
+  const scans = (s.recentScans || []).filter((item) => {
+    if (!q) return true;
+    const hay = [item.filename, item.placeName, item.generalArea, item.countryCode, ...(item.brands || [])].filter(Boolean).join(' ').toLowerCase();
+    return hay.includes(q);
+  });
+
+  if (scans.length === 0) {
+    storageEntriesList.innerHTML = '<li class="empty-state">No saved scans match yet. Drop any photo or video to save it automatically to persistent storage!</li>';
+    return;
+  }
+
+  for (const sc of scans) {
+    const li = document.createElement('li');
+    li.className = 'storage-entry-row';
+    li.innerHTML = `
+      <div class="storage-entry-left">
+        ${sc.mediaUrl ? `<img class="storage-thumb" src="${escapeHtml(sc.mediaUrl)}" alt="${escapeHtml(sc.filename)}" loading="lazy" />` : '<div class="storage-thumb" style="display:flex;align-items:center;justify-content:center;font-size:10px;color:#64748b;">IMG</div>'}
+        <div class="storage-entry-meta">
+          <div class="storage-entry-title">${escapeHtml(sc.flag || '📍')} ${escapeHtml(sc.placeName || sc.filename)}</div>
+          <div class="storage-entry-sub">${escapeHtml(sc.filename)}${sc.generalArea ? ` • ${escapeHtml(sc.generalArea)}` : ''} • ${new Date(sc.createdAt).toLocaleString()}</div>
+          <div class="storage-entry-tags">
+            ${sc.precisionPct != null ? `<span class="badge badge-grounded">${sc.precisionPct}% prec</span>` : ''}
+            ${sc.chatCount > 0 ? `<span class="badge badge-ai">💬 ${sc.chatCount} msgs</span>` : ''}
+            ${sc.verdict ? `<span class="badge badge-ok">🎓 ${escapeHtml(sc.verdict)}</span>` : ''}
+            ${sc.brands?.length ? `<span class="badge badge-brand">${escapeHtml(sc.brands.slice(0, 2).join(', '))}</span>` : ''}
+          </div>
+        </div>
+      </div>
+      <div class="storage-entry-actions">
+        <button type="button" class="btn btn-secondary btn-xs vault-open-btn">Open</button>
+        <button type="button" class="remove-btn" title="Delete permanently from storage">✕</button>
+      </div>
+    `;
+    const openFn = async () => {
+      await loadSavedScanIntoWorkspace(sc.id, true);
+      storageModal.classList.add('hidden');
+    };
+    li.querySelector('.storage-entry-left')?.addEventListener('click', openFn);
+    li.querySelector('.vault-open-btn')?.addEventListener('click', openFn);
+    li.querySelector('.remove-btn')?.addEventListener('click', async () => {
+      await fetch(`/api/storage/scans/${encodeURIComponent(sc.id)}`, { method: 'DELETE', headers: buildAccessHeaders() });
+      const activeIdx = state.items.findIndex((x) => x.storageId === sc.id);
+      if (activeIdx >= 0) removeItem(state.items[activeIdx].id);
+      await fetchStorageSummary();
+      renderStorageModal();
+    });
+    storageEntriesList.appendChild(li);
+  }
+}
+
+if (storageModalBtn) {
+  storageModalBtn.addEventListener('click', async () => {
+    await fetchStorageSummary();
+    renderStorageModal();
+    storageModal.classList.remove('hidden');
+  });
+}
+if (closeStorageModal) {
+  closeStorageModal.addEventListener('click', () => storageModal.classList.add('hidden'));
+}
+if (storageModal) {
+  storageModal.addEventListener('click', (e) => {
+    if (e.target === storageModal) storageModal.classList.add('hidden');
+  });
+}
+if (storageSearchInput) {
+  storageSearchInput.addEventListener('input', () => renderStorageModal());
+}
+if (vaultTabScans) {
+  vaultTabScans.addEventListener('click', () => {
+    state.vaultTab = 'scans';
+    renderStorageModal();
+  });
+}
+if (vaultTabSearches) {
+  vaultTabSearches.addEventListener('click', () => {
+    state.vaultTab = 'searches';
+    renderStorageModal();
+  });
+}
+if (storageRestoreAllBtn) {
+  storageRestoreAllBtn.addEventListener('click', async () => {
+    await restoreSavedScansFromVault(25, false);
+    storageModal.classList.add('hidden');
+  });
+}
+if (storageBackupBtn) {
+  storageBackupBtn.addEventListener('click', async () => {
+    try {
+      const res = await fetch('/api/storage/export', { headers: buildAccessHeaders() });
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const text = await res.text();
+      downloadBlob(text, `geoforensics-full-backup-${new Date().toISOString().slice(0, 10)}.json`, 'application/json');
+      showStatus('Downloaded full backup of all scans, chats, searches, and training memory.', 'success');
+    } catch (err) {
+      showStatus(`Backup failed: ${err.message}`, 'error');
+    }
+  });
+}
+if (storageClearBtn) {
+  storageClearBtn.addEventListener('click', async () => {
+    if (!window.confirm('Permanently delete all saved scans and chats from storage? (Your trained lessons are kept.)')) return;
+    await fetch('/api/storage/scans', { method: 'DELETE', headers: buildAccessHeaders() });
+    await fetchStorageSummary();
+    renderStorageModal();
+    showStatus('Cleared saved scans from Storage Vault.', 'success');
+  });
+}
 
 if (trainingModalBtn) {
   trainingModalBtn.addEventListener('click', async () => {
@@ -2512,4 +2811,5 @@ visionClearBtn.addEventListener('click', () => {
 updateControls();
 fetchEnvVisionConfig();
 fetchTrainingStats();
+restoreSavedScansFromVault(15, true);
 loadClueCatalog();

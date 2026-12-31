@@ -30,6 +30,7 @@ import {
   deleteTrainingEntry,
   getTrainingStats
 } from './training-store.js';
+import { createStorageVault } from './storage-vault.js';
 import {
   isLoopbackIp,
   securityHeadersMiddleware,
@@ -149,7 +150,9 @@ export function createApp(options = {}) {
     }
   });
 
-  const trainingStorePath = options.trainingStorePath || null;
+  const vault = createStorageVault(options.dataDir || null);
+  const trainingStorePath = options.trainingStorePath
+    || (options.dataDir ? path.join(options.dataDir, 'training-memory.json') : null);
 
   app.get('/api/health', (_req, res) => {
     res.json({
@@ -221,6 +224,12 @@ export function createApp(options = {}) {
         actualCountry,
         actualCountryCode
       }, trainingStorePath);
+      if (body.storageId) {
+        await vault.updateScan(String(body.storageId), (existing) => ({
+          ...existing,
+          feedbackVerdict: body.verdict
+        })).catch(() => {});
+      }
       const stats = await getTrainingStats(trainingStorePath);
       res.json({ ok: true, entry, stats });
     } catch (err) {
@@ -234,18 +243,94 @@ export function createApp(options = {}) {
     res.json({ ok: result.deleted, stats });
   });
 
+  // Persistent Storage Vault endpoints (scans, images, chats, searches, full backup export)
+  app.get('/api/storage/summary', async (_req, res) => {
+    const trainingStats = await getTrainingStats(trainingStorePath);
+    const summary = await vault.getSummary(trainingStats);
+    res.json(summary);
+  });
+
+  app.get('/api/storage/scans', async (req, res) => {
+    const query = typeof req.query.q === 'string' ? req.query.q : '';
+    const limit = Number(req.query.limit) || 100;
+    const scans = await vault.listScans({ query, limit });
+    res.json({ count: scans.length, scans });
+  });
+
+  app.get('/api/storage/scans/:id', async (req, res) => {
+    const record = await vault.getScan(req.params.id);
+    if (!record) return res.status(404).json({ error: 'Saved scan not found.' });
+    res.json(record);
+  });
+
+  app.get('/api/storage/media/:id', async (req, res) => {
+    const media = await vault.getScanMedia(req.params.id);
+    if (!media) return res.status(404).json({ error: 'Stored media not found.' });
+    res.setHeader('Content-Type', media.mimeType);
+    res.setHeader('Cache-Control', 'public, max-age=86400');
+    res.send(media.buffer);
+  });
+
+  app.delete('/api/storage/scans/:id', async (req, res) => {
+    const result = await vault.deleteScan(req.params.id);
+    const trainingStats = await getTrainingStats(trainingStorePath);
+    const summary = await vault.getSummary(trainingStats);
+    res.json({ ok: result.deleted, summary });
+  });
+
+  app.delete('/api/storage/scans', async (req, res) => {
+    const includeSearches = req.query.scope === 'all';
+    const result = await vault.clearScans(includeSearches);
+    const trainingStats = await getTrainingStats(trainingStorePath);
+    const summary = await vault.getSummary(trainingStats);
+    res.json({ ok: true, ...result, summary });
+  });
+
+  app.get('/api/storage/searches', async (req, res) => {
+    const searches = await vault.listSearches(Number(req.query.limit) || 50);
+    res.json({ count: searches.length, searches });
+  });
+
+  app.delete('/api/storage/searches/:id', async (req, res) => {
+    const result = await vault.deleteSearch(req.params.id);
+    res.json({ ok: result.deleted, remaining: result.remaining });
+  });
+
+  app.get('/api/storage/export', async (_req, res) => {
+    const trainingStats = await getTrainingStats(trainingStorePath);
+    const bundle = await vault.exportAll(trainingStats);
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('Content-Disposition', 'attachment; filename="geoforensics-full-backup.json"');
+    res.send(JSON.stringify(bundle, null, 2));
+  });
+
   app.post('/api/chat-research', scanLimiter, upload.single('photo'), async (req, res) => {
     try {
       const message = String(req.body?.message || '').trim();
       if (!message) {
         return res.status(400).json({ error: 'Please provide a message to research.' });
       }
+      const storageId = String(req.body?.storageId || '').trim() || null;
       const override = extractVisionOverride(req);
       const history = safeJsonParse(req.body?.history, []) || [];
-      const photoAnalysis = safeJsonParse(req.body?.photoAnalysis, null);
-      const photoImage = req.file
+      let photoAnalysis = safeJsonParse(req.body?.photoAnalysis, null);
+      let photoImage = req.file
         ? { buffer: req.file.buffer, mimeType: req.file.mimetype || 'image/jpeg' }
         : null;
+
+      // If chatting on a restored scan from storage, automatically reload its stored photo & analysis!
+      if (storageId) {
+        if (!photoImage) {
+          const storedMedia = await vault.getScanMedia(storageId);
+          if (storedMedia) {
+            photoImage = { buffer: storedMedia.buffer, mimeType: storedMedia.mimeType };
+          }
+        }
+        if (!photoAnalysis || Object.keys(photoAnalysis).length === 0) {
+          const saved = await vault.getScan(storageId);
+          if (saved?.data?.vision) photoAnalysis = saved.data.vision;
+        }
+      }
 
       const result = await chatResearchWithLightGemini({
         message,
@@ -258,6 +343,22 @@ export function createApp(options = {}) {
         },
         trainingStorePath
       });
+
+      // Persist the conversation turn permanently into the scan's storage record
+      if (storageId) {
+        await vault.appendChatTurn(
+          storageId,
+          { role: 'user', text: message },
+          {
+            role: 'assistant',
+            text: result.reply,
+            model: result.model,
+            suggestedLocations: result.suggestedLocations || [],
+            webHits: result.webHits || []
+          }
+        ).catch(() => {});
+      }
+
       res.json(result);
     } catch (err) {
       const status = Number(err?.statusCode) || 400;
@@ -321,7 +422,18 @@ export function createApp(options = {}) {
     try {
       const allFiles = Array.isArray(req.files) ? req.files : [];
       const primary = allFiles.find((f) => f.fieldname === 'photo') || allFiles[0];
-      if (!primary) {
+      const storageId = String(req.body?.storageId || '').trim() || null;
+
+      let primaryImage = primary
+        ? { buffer: primary.buffer, mimeType: primary.mimetype || 'image/jpeg' }
+        : null;
+      if (!primaryImage && storageId) {
+        const storedMedia = await vault.getScanMedia(storageId);
+        if (storedMedia) {
+          primaryImage = { buffer: storedMedia.buffer, mimeType: storedMedia.mimeType };
+        }
+      }
+      if (!primaryImage) {
         return res.status(400).json({ error: 'Please upload an image under the "photo" field.' });
       }
       const extraFiles = allFiles.filter((f) => f !== primary && f.fieldname === 'extraFrames');
@@ -331,7 +443,7 @@ export function createApp(options = {}) {
       const context = safeJsonParse(req.body?.context, {}) || {};
 
       const vision = await runForensicVisualPipeline({
-        primaryImage: { buffer: primary.buffer, mimeType: primary.mimetype || 'image/jpeg' },
+        primaryImage,
         extraImages: extraFiles.map((f) => ({ buffer: f.buffer, mimeType: f.mimetype || 'image/jpeg' })),
         contextMetadata: context,
         overrideConfig: override,
@@ -346,7 +458,24 @@ export function createApp(options = {}) {
         address = mergeGroundedAddress(rawAddr, top);
       }
 
-      res.json({ vision, address });
+      if (storageId) {
+        await vault.updateScan(storageId, (existing) => {
+          const nextData = {
+            ...(existing.data || {}),
+            vision,
+            visionError: null
+          };
+          if (!nextData.hasLocation && address) {
+            nextData.address = address;
+            nextData.locationSource = 'ai_vision';
+          } else if (nextData.hasLocation && vision?.candidates?.[0]) {
+            nextData.locationSource = 'both';
+          }
+          return { ...existing, data: nextData };
+        }).catch(() => {});
+      }
+
+      res.json({ vision, address, storageId });
     } catch (err) {
       res.status(400).json({ error: err?.message || 'Visual analysis failed' });
     }
@@ -460,7 +589,7 @@ export function createApp(options = {}) {
           }
         }
 
-        results.push({
+        const itemResult = {
           ...meta,
           address,
           astronomy,
@@ -469,7 +598,24 @@ export function createApp(options = {}) {
           visionError,
           exifVsAiDistanceKm,
           locationSource
-        });
+        };
+
+        // Automatically persist every scanned photo/video & its report into the Storage Vault
+        if (String(req.body?.saveToStorage || 'true').toLowerCase() !== 'false') {
+          try {
+            const saved = await vault.saveScan({
+              data: itemResult,
+              imageBuffer: file.buffer,
+              imageMimeType: file.mimetype || 'image/jpeg'
+            });
+            itemResult.storageId = saved.id;
+            itemResult.mediaUrl = saved.summary.mediaUrl;
+          } catch {
+            // Keep scan response working even if disk is temporarily unavailable
+          }
+        }
+
+        results.push(itemResult);
       }
 
       res.json({
@@ -522,6 +668,17 @@ export function createApp(options = {}) {
       if (coords) {
         const coordinates = buildCoordinateDetails(coords.lat, coords.lon);
         const address = await reverseGeocode(coordinates.lat, coordinates.lon);
+        await vault.saveSearch({
+          query: q,
+          mode: 'coordinates',
+          topResult: {
+            displayName: address?.displayName || q,
+            lat: coordinates.lat,
+            lon: coordinates.lon,
+            countryCode: address?.countryCode || null,
+            flag: address?.flag || null
+          }
+        }).catch(() => {});
         return res.json({
           mode: 'coordinates',
           query: q,
@@ -531,6 +688,13 @@ export function createApp(options = {}) {
       }
 
       const results = await searchPlace(q);
+      if (results.length > 0) {
+        await vault.saveSearch({
+          query: q,
+          mode: 'search',
+          topResult: results[0]
+        }).catch(() => {});
+      }
       return res.json({
         mode: 'search',
         query: q,
