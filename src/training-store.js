@@ -220,20 +220,35 @@ export async function retrieveRelevantTrainingMemory({
   });
 
   scored.sort((a, b) => b.score - a.score);
-  // Strip ownerId & filename so the AI receives strictly anonymized geographic training signals
-  return scored.slice(0, limit).map(({ entry }) => ({
-    id: entry.id,
-    verdict: entry.verdict,
-    predictedPlace: entry.predictedPlace,
-    predictedCountryCode: entry.predictedCountryCode,
-    actualPlace: entry.actualPlace,
-    actualCountryCode: entry.actualCountryCode,
-    actualLat: entry.actualLat,
-    actualLon: entry.actualLon,
-    userNote: entry.userNote,
-    brands: entry.brands,
-    architectureSummary: entry.architectureSummary
-  }));
+
+  // Count how many users collectively confirmed or corrected the same place so consensus carries extra weight!
+  const placeVotes = new Map();
+  for (const e of entries) {
+    const key = String(e.actualPlace || e.predictedPlace || '').trim().toLowerCase();
+    if (!key) continue;
+    placeVotes.set(key, (placeVotes.get(key) || 0) + 1);
+  }
+
+  // Strip ownerId & filename so the AI & all other users receive strictly anonymized collective intelligence
+  return scored.slice(0, limit).map(({ entry }) => {
+    const voteKey = String(entry.actualPlace || entry.predictedPlace || '').trim().toLowerCase();
+    return {
+      id: entry.id,
+      verdict: entry.verdict,
+      predictedPlace: entry.predictedPlace,
+      predictedCountryCode: entry.predictedCountryCode,
+      predictedLat: entry.predictedLat,
+      predictedLon: entry.predictedLon,
+      actualPlace: entry.actualPlace,
+      actualCountryCode: entry.actualCountryCode,
+      actualLat: entry.actualLat,
+      actualLon: entry.actualLon,
+      userNote: entry.userNote,
+      brands: entry.brands,
+      architectureSummary: entry.architectureSummary,
+      consensusCount: placeVotes.get(voteKey) || 1
+    };
+  });
 }
 
 export function formatTrainingLessonsForPrompt(lessons = []) {
@@ -241,19 +256,20 @@ export function formatTrainingLessonsForPrompt(lessons = []) {
 
   const lines = lessons.map((l, i) => {
     const brandTag = l.brands?.length ? ` [Brands: ${l.brands.join(', ')}]` : '';
+    const votesTag = l.consensusCount > 1 ? ` [Verified by ${l.consensusCount} user reports]` : '';
     const noteTag = l.userNote ? ` — Visual clue: "${l.userNote}"` : '';
     const coordTag = (typeof l.actualLat === 'number' && typeof l.actualLon === 'number')
       ? ` (${l.actualLat}, ${l.actualLon})`
       : '';
 
     if (l.verdict === 'wrong') {
-      return `${i + 1}. [CORRECTION — DO NOT REPEAT MISTAKE]${brandTag} Previously misidentified as "${l.predictedPlace || 'unknown'}", ACTUALLY located at "${l.actualPlace || 'different location'}"${coordTag}.${noteTag}`;
+      return `${i + 1}. [COLLECTIVE CORRECTION — DO NOT REPEAT MISTAKE]${brandTag}${votesTag} Previously misidentified as "${l.predictedPlace || 'unknown'}", ACTUALLY located at "${l.actualPlace || 'different location'}"${coordTag}.${noteTag}`;
     }
     if (l.verdict === 'imprecise') {
-      return `${i + 1}. [PRECISION FEEDBACK]${brandTag} Area "${l.predictedPlace || 'unknown'}" was right region but too imprecise${l.actualPlace ? `; exact location was "${l.actualPlace}"${coordTag}` : ''}.${noteTag}`;
+      return `${i + 1}. [COLLECTIVE PRECISION FEEDBACK]${brandTag}${votesTag} Area "${l.predictedPlace || 'unknown'}" was right region but too imprecise${l.actualPlace ? `; exact location was "${l.actualPlace}"${coordTag}` : ''}.${noteTag}`;
     }
-    return `${i + 1}. [VERIFIED CORRECT]${brandTag} "${l.predictedPlace || l.actualPlace}" confirmed accurate.${noteTag}`;
+    return `${i + 1}. [COLLECTIVE VERIFIED CORRECT]${brandTag}${votesTag} "${l.predictedPlace || l.actualPlace}" confirmed accurate.${noteTag}`;
   });
 
-  return `USER-TRAINED MEMORY & PAST CORRECTIONS (Apply these learned lessons!):\n${lines.join('\n')}`;
+  return `SHARED COLLECTIVE AI TRAINING MEMORY (Learned from all users — apply these lessons!):\n${lines.join('\n')}`;
 }

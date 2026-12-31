@@ -36,6 +36,11 @@ import {
   deleteTrainingEntry,
   retrieveRelevantTrainingMemory
 } from '../src/training-store.js';
+import {
+  harvestPassiveKnowledgeForPlace,
+  retrieveRelevantPassiveKnowledge,
+  buildGoogleStreetViewUrl
+} from '../src/passive-learner.js';
 import { createStorageVault } from '../src/storage-vault.js';
 import { createApp } from '../src/server.js';
 
@@ -946,11 +951,11 @@ test('persists user training feedback, injects lessons into future scans, guaran
     }, 3, tempTrainingPath);
     assert.equal(relevant[0].id, wrongEntry.id);
 
-    // 2. Pipeline injects USER-TRAINED MEMORY & fills >= 3 diverse candidates when uncertain!
+    // 2. Pipeline injects SHARED COLLECTIVE AI TRAINING MEMORY & fills >= 3 diverse candidates when uncertain!
     let sawTrainingInPrompt = false;
     const mockUncertainVision = async (_url, opts) => {
       const promptText = JSON.parse(opts.body).contents[0].parts[0].text;
-      if (promptText.includes('USER-TRAINED MEMORY') && promptText.includes('Loughton')) {
+      if (promptText.includes('TRAINING MEMORY') && promptText.includes('Loughton')) {
         sawTrainingInPrompt = true;
       }
       return {
@@ -1330,5 +1335,159 @@ test('encrypts all photo data at rest (AES-256-GCM) and isolates access strictly
   } finally {
     await new Promise((resolve) => server.close(resolve));
     await fs.rm(tempVaultDir, { recursive: true, force: true });
+  }
+});
+
+test('shares collective training across ALL users and passively learns street-level OSM/Wikimedia/Street View profiles', async () => {
+  const tempDir = path.join(os.tmpdir(), `geoforensics-collective-${Date.now()}-${Math.random().toString(36).slice(2)}`);
+  const trainingPath = path.join(tempDir, 'training-memory.enc');
+  const passivePath = path.join(tempDir, 'passive-knowledge.enc');
+
+  try {
+    // 1. User A trains a correction (Greenwich -> Loughton)
+    await addTrainingFeedback({
+      ownerId: 'owner-user-a-1111111111111111',
+      verdict: 'wrong',
+      filename: 'user-a-private.jpg',
+      predictedPlace: "Sainsbury's Greenwich",
+      predictedLat: 51.4911,
+      predictedLon: 0.0133,
+      actualPlace: "Sainsbury's Loughton, Old Station Road",
+      actualCountryCode: 'GB',
+      actualLat: 51.6431,
+      actualLon: 0.0545,
+      userNote: 'Low red-brick frontage by Loughton station',
+      brands: ["Sainsbury's"]
+    }, trainingPath);
+
+    // 2. Passive street-level harvester learns real OSM architecture + Wikimedia street photos + Street View URL
+    const mockStreetFetch = async (url) => {
+      if (url.includes('overpass-api.de')) {
+        return {
+          ok: true,
+          async json() {
+            return {
+              elements: [
+                { tags: { highway: 'secondary', name: 'Old Station Road', ref: 'A121' } },
+                { tags: { building: 'retail', 'building:material': 'brick', 'roof:shape': 'gabled' } },
+                { tags: { shop: 'supermarket', name: "Sainsbury's", 'addr:postcode': 'IG10 4PE' } },
+                { tags: { railway: 'station', name: 'Loughton' } }
+              ]
+            };
+          }
+        };
+      }
+      if (url.includes('commons.wikimedia.org')) {
+        return {
+          ok: true,
+          async json() {
+            return {
+              query: {
+                pages: {
+                  99: { title: 'File:Sainsburys_Old_Station_Road_Loughton.jpg' }
+                }
+              }
+            };
+          }
+        };
+      }
+      return { ok: true, async json() { return {}; } };
+    };
+
+    const harvested = await harvestPassiveKnowledgeForPlace({
+      placeName: "Sainsbury's Loughton",
+      city: 'Loughton',
+      country: 'United Kingdom',
+      countryCode: 'GB',
+      lat: 51.6431,
+      lon: 0.0545,
+      brands: ["Sainsbury's"],
+      customPath: passivePath,
+      fetchImpl: mockStreetFetch
+    });
+
+    assert.ok(harvested.streets.includes('Old Station Road'));
+    assert.ok(harvested.stations.includes('Loughton'));
+    assert.ok(harvested.buildingMaterials.includes('brick'));
+    assert.match(harvested.streetView.viewerUrl, /google\.com\/maps\/@\?api=1&map_action=pano&viewpoint=51\.643100,0\.054500/);
+
+    // Verify passive-knowledge.enc is encrypted at rest (GFV1)
+    const rawPassive = await fs.readFile(passivePath);
+    assert.equal(rawPassive.subarray(0, 4).toString('ascii'), 'GFV1');
+    assert.equal(rawPassive.includes(Buffer.from('Old Station Road')), false);
+
+    // 3. Another user (User B) scans a Sainsbury's photo; LLM wrongly guesses Greenwich ->
+    // Collective training AUTOMATICALLY demotes Greenwich, promotes Loughton to #1, and attaches Street View links!
+    const mockWrongGuessVision = async () => ({
+      ok: true,
+      async json() {
+        return {
+          candidates: [{
+            content: {
+              parts: [{
+                text: JSON.stringify({
+                  summary: "Sainsbury's store in Greater London.",
+                  detectedBrands: [{ name: "Sainsbury's", logoOrVisualCue: 'Orange signage', footprintRegion: 'UK' }],
+                  candidates: [{
+                    rank: 1,
+                    precisionTier: 'exact_poi_or_address',
+                    placeName: "Sainsbury's Greenwich",
+                    city: 'London',
+                    country: 'United Kingdom',
+                    countryCode: 'GB',
+                    lat: 51.4911,
+                    lon: 0.0133,
+                    radiusKm: 0.5,
+                    confidence: 0.64,
+                    searchQueries: ["Sainsbury's London"]
+                  }]
+                })
+              }]
+            }
+          }]
+        };
+      }
+    });
+
+    const mockEmptyGround = async () => ({ ok: true, async json() { return { features: [], elements: [], query: { pages: {}, search: [] } }; } });
+    const img = { buffer: createStrippedJpeg(64, 64, [240, 100, 10]), mimeType: 'image/jpeg' };
+
+    const userBScan = await runForensicVisualPipeline({
+      primaryImage: img,
+      overrideConfig: { provider: 'gemini', apiKey: 'test-key' },
+      analysisDepth: 'fast',
+      trainingStorePath: trainingPath,
+      passiveKnowledgePath: passivePath,
+      fetchImpl: mockWrongGuessVision,
+      groundingFetchImpl: mockEmptyGround
+    });
+
+    assert.equal(userBScan.pipeline.collectiveTrainingActive, true);
+    assert.ok(userBScan.pipeline.trainingLessonsApplied >= 1);
+    assert.ok(userBScan.pipeline.passiveProfilesApplied >= 1);
+    assert.match(userBScan.candidates[0].placeName, /Loughton/i, 'Collective training from User A must promote Loughton above demoted Greenwich for User B!');
+    assert.equal(userBScan.candidates[0].collectiveTrained, true);
+    assert.match(userBScan.candidates[0].streetViewUrl, /google\.com\/maps\/@\?api=1&map_action=pano/);
+    const greenwichCand = userBScan.candidates.find((c) => /Greenwich/i.test(c.placeName));
+    assert.ok(greenwichCand?.collectiveWarning, 'Greenwich decoy must carry collective community warning');
+
+    // 4. Verify /api/learning/status endpoint reports collective + passive stats cleanly
+    const app = createApp({ dataDir: tempDir, trainingStorePath: trainingPath, passiveKnowledgePath: passivePath, enablePassiveHarvest: false });
+    const server = await new Promise((resolve) => {
+      const s = app.listen(0, '127.0.0.1', () => resolve(s));
+    });
+    try {
+      const status = await fetch(`http://127.0.0.1:${server.address().port}/api/learning/status`).then((r) => r.json());
+      assert.equal(status.collectiveTrainingActive, true);
+      assert.equal(status.communityLessons, 1);
+      assert.equal(status.passiveSpotsLearned, 1);
+      assert.equal(buildGoogleStreetViewUrl(51.6431, 0.0545), 'https://www.google.com/maps/@?api=1&map_action=pano&viewpoint=51.643100,0.054500');
+      const passiveFound = await retrieveRelevantPassiveKnowledge({ brands: ["Sainsbury's"], countryCode: 'GB' }, 3, passivePath);
+      assert.equal(passiveFound.length, 1);
+    } finally {
+      await new Promise((resolve) => server.close(resolve));
+    }
+  } finally {
+    await fs.rm(tempDir, { recursive: true, force: true });
   }
 });

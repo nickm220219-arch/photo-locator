@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>GeoForensics Studio — International Photo &amp; Store Locator</title>
-  <meta name="theme-color" content="#060913" />
+  <meta name="theme-color" content="#0f0f0f" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <meta property="og:title" content="GeoForensics Studio — International Photo &amp; Store Locator" />
@@ -57,8 +57,8 @@
       <button id="storage-modal-btn" class="btn btn-secondary btn-sm" title="Your private AES-256-GCM encrypted vault (only accessible by you)">
         🔒 Vault: <span id="storage-count">0</span>
       </button>
-      <button id="training-modal-btn" class="btn btn-secondary btn-sm" title="View &amp; manage your trained location lessons">
-        🎓 Trained: <span id="training-count">0</span>
+      <button id="training-modal-btn" class="btn btn-secondary btn-sm" title="Shared Community AI Brain &amp; your trained lessons (training helps ALL users)">
+        🧠 Brain: <span id="training-count">0</span>
       </button>
       <button id="vision-settings-btn" class="btn btn-vision btn-sm" title="Configure AI visual geolocation">
         <span class="status-dot" id="vision-status-dot"></span>
@@ -107,10 +107,10 @@
     <aside class="sidebar" id="sidebar-panel">
       <!-- Clean Hero Banner shown when Map is Hidden (before sending a photo) -->
       <section class="hero-intro" id="hero-intro">
-        <div class="hero-badge">🛰️ Satellite Precision • 🔒 End-to-End Encrypted Vault</div>
+        <div class="hero-badge">🛰️ Live Satellite Map • 🧠 Shared Learning • 🔒 Private Encrypted Vault</div>
         <h2 class="hero-headline">Locate any photo or video on Earth.</h2>
         <p class="hero-copy">
-          Upload a crisp photo, screenshot, or video clip to instantly launch the live <strong>Satellite Map</strong>, decode UK &amp; global store logos, analyze sun/shadow geometry, and talk to <strong>Light Gemini AI</strong>.
+          Drop a photo, screenshot, or clip to open the <strong>Satellite Map</strong>, inspect UK &amp; global store logos, open <strong>Google Street View</strong>, and chat with <strong>Light Gemini</strong>. Every user's feedback trains the locator for everyone.
         </p>
       </section>
 
@@ -372,11 +372,11 @@
   <div id="training-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="training-modal-title">
     <div class="modal-card modal-wide">
       <div class="modal-header">
-        <h2 id="training-modal-title">🎓 Trained Location Memory</h2>
+        <h2 id="training-modal-title">🧠 Shared AI Brain &amp; Training Memory</h2>
         <button id="close-training-modal" class="btn btn-ghost btn-xs" aria-label="Close training memory">✕</button>
       </div>
       <p class="modal-desc">
-        Your <strong>Yes</strong>, <strong>Not Precise Enough</strong>, and <strong>No (Wrong)</strong> feedback is encrypted at rest (AES-256-GCM). Only you can view or delete your submitted entries here, while anonymized geographic &amp; brand patterns help train the AI locator.
+        Whenever <strong>any user</strong> clicks <strong>Yes</strong>, <strong>Not Precise</strong>, or <strong>No</strong>, anonymized location clues train the locator for <strong>everyone</strong>—plus the server passively learns street architecture, nearby shops, Wikimedia street photos &amp; Google Street View metadata in the background. Only <em>you</em> can view or delete your personal entries below.
       </p>
       <div id="training-stats-bar" class="training-stats-bar"></div>
       <ul id="training-entries-list" class="training-entries-list"></ul>

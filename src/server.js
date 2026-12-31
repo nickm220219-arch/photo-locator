@@ -30,6 +30,10 @@ import {
   deleteTrainingEntry,
   getTrainingStats
 } from './training-store.js';
+import {
+  harvestPassiveKnowledgeForPlace,
+  getPassiveLearningStats
+} from './passive-learner.js';
 import { createStorageVault } from './storage-vault.js';
 import {
   OWNER_COOKIE_NAME,
@@ -132,6 +136,9 @@ export function createApp(options = {}) {
   const vault = createStorageVault(options.dataDir || null);
   const trainingStorePath = options.trainingStorePath
     || (options.dataDir ? path.join(options.dataDir, 'training-memory.enc') : null);
+  const passiveKnowledgePath = options.passiveKnowledgePath
+    || (options.dataDir ? path.join(options.dataDir, 'passive-knowledge.enc') : null);
+  const enablePassiveHarvest = options.enablePassiveHarvest !== false;
 
   // Per-browser cryptographic owner session (HttpOnly cookie + optional x-owner-token for API clients).
   // Runs before static & API routes so initial page load establishes ONE consistent owner cookie.
@@ -226,9 +233,31 @@ export function createApp(options = {}) {
     }
   });
 
+  app.get('/api/learning/status', async (req, res) => {
+    const [trainingStats, passiveStats] = await Promise.all([
+      getTrainingStats(trainingStorePath, req.ownerId),
+      getPassiveLearningStats(passiveKnowledgePath)
+    ]);
+    res.json({
+      collectiveTrainingActive: true,
+      communityLessons: trainingStats.aiGlobalTotal || 0,
+      yourLessons: trainingStats.total || 0,
+      passiveSpotsLearned: passiveStats.totalLearnedSpots || 0,
+      googleStreetViewApiEnabled: passiveStats.googleStreetViewApiEnabled,
+      recentLearnedSpots: passiveStats.recentSpots || []
+    });
+  });
+
   app.get('/api/training', async (req, res) => {
-    const stats = await getTrainingStats(trainingStorePath, req.ownerId);
-    res.json(stats);
+    const [stats, passiveStats] = await Promise.all([
+      getTrainingStats(trainingStorePath, req.ownerId),
+      getPassiveLearningStats(passiveKnowledgePath)
+    ]);
+    res.json({
+      ...stats,
+      passiveSpotsLearned: passiveStats.totalLearnedSpots || 0,
+      googleStreetViewApiEnabled: passiveStats.googleStreetViewApiEnabled
+    });
   });
 
   app.post('/api/training/feedback', async (req, res) => {
@@ -268,6 +297,25 @@ export function createApp(options = {}) {
           feedbackVerdict: body.verdict
         })).catch(() => {});
       }
+
+      // Passively harvest street-level architecture, OSM shops/streets, Wikimedia photos & Google Street View metadata
+      // for the confirmed or corrected place so ALL users benefit on future scans!
+      const learnLat = Number.isFinite(Number(actualLat)) ? Number(actualLat) : (body.verdict === 'correct' && Number.isFinite(Number(body.predictedLat)) ? Number(body.predictedLat) : null);
+      const learnLon = Number.isFinite(Number(actualLon)) ? Number(actualLon) : (body.verdict === 'correct' && Number.isFinite(Number(body.predictedLon)) ? Number(body.predictedLon) : null);
+      if (enablePassiveHarvest && learnLat !== null && learnLon !== null) {
+        harvestPassiveKnowledgeForPlace({
+          placeName: body.actualPlace || body.predictedPlace || 'User-Trained Location',
+          country: actualCountry || body.predictedCountry || null,
+          countryCode: actualCountryCode || body.predictedCountryCode || null,
+          lat: learnLat,
+          lon: learnLon,
+          brands: Array.isArray(body.brands) ? body.brands : [],
+          visualClues: [body.userNote, body.architectureSummary].filter(Boolean),
+          source: 'user_training',
+          customPath: passiveKnowledgePath
+        }).catch(() => {});
+      }
+
       const stats = await getTrainingStats(trainingStorePath, req.ownerId);
       res.json({ ok: true, entry, stats });
     } catch (err) {
@@ -382,7 +430,8 @@ export function createApp(options = {}) {
           ...override,
           lightModel: req.body?.lightModel || LIGHT_GEMINI_MODEL
         },
-        trainingStorePath
+        trainingStorePath,
+        passiveKnowledgePath
       });
 
       // Persist the conversation turn encrypted inside this uploader's scan record
@@ -490,7 +539,8 @@ export function createApp(options = {}) {
         contextMetadata: context,
         overrideConfig: override,
         analysisDepth,
-        trainingStorePath
+        trainingStorePath,
+        passiveKnowledgePath
       });
 
       let address = null;
@@ -498,6 +548,20 @@ export function createApp(options = {}) {
       if (top && typeof top.lat === 'number' && typeof top.lon === 'number') {
         const rawAddr = await reverseGeocode(top.lat, top.lon);
         address = mergeGroundedAddress(rawAddr, top);
+        if (enablePassiveHarvest && (top.grounding?.verified || (top.confidence || 0) >= 0.8)) {
+          harvestPassiveKnowledgeForPlace({
+            placeName: top.placeName || address?.displayName,
+            city: top.city || address?.city || null,
+            country: top.country || address?.country || null,
+            countryCode: top.countryCode || address?.countryCode || null,
+            lat: top.lat,
+            lon: top.lon,
+            brands: (vision.matchedBrands || []).map((b) => b.name),
+            visualClues: [vision.architecture?.regionalStyle, vision.architecture?.brickAndMasonry].filter(Boolean),
+            source: 'visual_scan',
+            customPath: passiveKnowledgePath
+          }).catch(() => {});
+        }
       }
 
       if (storageId) {
@@ -605,7 +669,8 @@ export function createApp(options = {}) {
               contextMetadata: nonGpsContext,
               overrideConfig: visionOverride,
               analysisDepth,
-              trainingStorePath
+              trainingStorePath,
+              passiveKnowledgePath
             });
 
             const top = vision.candidates?.[0];
@@ -655,6 +720,27 @@ export function createApp(options = {}) {
             itemResult.encrypted = true;
           } catch {
             // Keep scan response working even if disk is temporarily unavailable
+          }
+        }
+
+        // Passively learn street-level map/architecture facts in the background for high-confidence / EXIF spots
+        if (enablePassiveHarvest) {
+          const topAi = vision?.candidates?.[0];
+          const pLat = meta.coordinates?.lat ?? (topAi && (topAi.grounding?.verified || (topAi.confidence || 0) >= 0.8) ? topAi.lat : null);
+          const pLon = meta.coordinates?.lon ?? (topAi && (topAi.grounding?.verified || (topAi.confidence || 0) >= 0.8) ? topAi.lon : null);
+          if (typeof pLat === 'number' && typeof pLon === 'number') {
+            harvestPassiveKnowledgeForPlace({
+              placeName: address?.landmark || topAi?.placeName || address?.city || address?.displayName || 'Verified Location',
+              city: address?.city || topAi?.city || null,
+              country: address?.country || topAi?.country || null,
+              countryCode: address?.countryCode || topAi?.countryCode || null,
+              lat: pLat,
+              lon: pLon,
+              brands: (vision?.matchedBrands || []).map((b) => b.name),
+              visualClues: [vision?.architecture?.regionalStyle, vision?.architecture?.brickAndMasonry].filter(Boolean),
+              source: meta.hasLocation ? 'exif_scan' : 'ai_scan',
+              customPath: passiveKnowledgePath
+            }).catch(() => {});
           }
         }
 

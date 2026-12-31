@@ -1278,6 +1278,7 @@ function renderInspector() {
           <button class="copy-btn" data-copy="${escapeHtml(displayCoords.dms)}">Copy</button>
         </div>
         <div class="link-row">
+          <a class="map-link map-link-sv" href="https://www.google.com/maps/@?api=1&amp;map_action=pano&amp;viewpoint=${displayCoords.lat.toFixed(6)},${displayCoords.lon.toFixed(6)}" target="_blank" rel="noopener noreferrer">👁 Street View ↗</a>
           <a class="map-link" href="${escapeHtml(displayCoords.googleMapsUrl)}" target="_blank" rel="noopener noreferrer">Google Maps ↗</a>
           <a class="map-link" href="${escapeHtml(displayCoords.openStreetMapUrl)}" target="_blank" rel="noopener noreferrer">OpenStreetMap ↗</a>
           <a class="map-link" href="${escapeHtml(displayCoords.appleMapsUrl)}" target="_blank" rel="noopener noreferrer">Apple Maps ↗</a>
@@ -1308,7 +1309,10 @@ function renderInspector() {
                   <span>Precision: ${c.precisionPct ?? 50}% (${formatRadius(c.radiusKm)})</span>
                   <span>•</span>
                   <span>Area Confidence: ${c.confidencePct ?? Math.round((c.confidence || 0) * 100)}%</span>
+                  ${c.collectiveTrained ? '<span class="badge badge-ok">🧠 Community Verified</span>' : ''}
+                  ${c.streetViewUrl ? `<a class="cand-sv-link" href="${escapeHtml(c.streetViewUrl)}" target="_blank" rel="noopener noreferrer" onclick="event.stopPropagation()">👁 Street View ↗</a>` : ''}
                 </div>
+                ${c.collectiveWarning ? `<div class="match-contra">⚠ ${escapeHtml(c.collectiveWarning)}</div>` : ''}
                 ${c.reasoning ? `<div class="candidate-reason">${escapeHtml(c.reasoning)}</div>` : ''}
               </div>
             `).join('')}
@@ -1610,19 +1614,20 @@ async function fetchTrainingStats() {
     if (!res.ok) return;
     const data = await res.json();
     state.trainingStats = data;
-    if (trainingCountEl) trainingCountEl.textContent = String(data.total || 0);
+    const sharedTotal = (data.aiGlobalTotal || 0) + (data.passiveSpotsLearned || 0);
+    if (trainingCountEl) trainingCountEl.textContent = String(sharedTotal);
   } catch {
     // ignore
   }
 }
 
 function renderTrainingModal() {
-  const s = state.trainingStats || { total: 0, correct: 0, imprecise: 0, wrong: 0, entries: [] };
+  const s = state.trainingStats || { total: 0, aiGlobalTotal: 0, passiveSpotsLearned: 0, correct: 0, imprecise: 0, wrong: 0, entries: [] };
   trainingStatsBar.innerHTML = `
-    <div class="t-stat"><strong>${s.total}</strong><span>Lessons</span></div>
-    <div class="t-stat"><strong style="color:#34d399;">${s.correct}</strong><span>Correct</span></div>
-    <div class="t-stat"><strong style="color:#fbbf24;">${s.imprecise}</strong><span>Imprecise</span></div>
-    <div class="t-stat"><strong style="color:#f87171;">${s.wrong}</strong><span>Corrected</span></div>
+    <div class="t-stat"><strong style="color:#ff0033;">${s.aiGlobalTotal || 0}</strong><span>Shared Lessons</span></div>
+    <div class="t-stat"><strong style="color:#3ea6ff;">${s.passiveSpotsLearned || 0}</strong><span>Street Spots</span></div>
+    <div class="t-stat"><strong style="color:#2ba640;">${s.total || 0}</strong><span>Your Entries</span></div>
+    <div class="t-stat"><strong style="color:#f9ab00;">${s.wrong || 0}</strong><span>Corrections</span></div>
   `;
   if (!s.entries || s.entries.length === 0) {
     trainingEntriesList.innerHTML = '<li class="empty-state">No training feedback saved yet. Scan a photo and click Yes, Not Precise, or No to teach the locator!</li>';
@@ -1682,16 +1687,16 @@ async function submitTrainingFeedback(item, verdict, actualPlace, userNote) {
     if (!res.ok) throw new Error(payload.error || `HTTP ${res.status}`);
 
     state.trainingStats = payload.stats;
-    if (trainingCountEl) trainingCountEl.textContent = String(payload.stats.total || 0);
+    fetchTrainingStats();
 
     item.showCorrectionForm = false;
     const savedLoc = payload.entry?.actualPlace
-      ? `Learned "${payload.entry.actualPlace}"${payload.entry.actualLat ? ` (${payload.entry.actualLat}, ${payload.entry.actualLon})` : ''}!`
-      : (verdict === 'correct' ? 'Confirmed as accurate in training memory!' : 'Recorded feedback in training memory!');
+      ? `Learned "${payload.entry.actualPlace}"${payload.entry.actualLat ? ` (${payload.entry.actualLat}, ${payload.entry.actualLon})` : ''} — now active for ALL users!`
+      : (verdict === 'correct' ? 'Confirmed accurate — shared with all users!' : 'Feedback saved — trains the locator for all users!');
     item.feedbackMessage = `✓ ${savedLoc}`;
     renderInspector();
     fetchStorageSummary();
-    showStatus(`Training saved (${payload.stats.total} total lessons). Future scans will apply this lesson!`, 'success');
+    showStatus(`Trained for ALL users (${payload.stats.aiGlobalTotal || payload.stats.total} shared lessons + passive street learning triggered)!`, 'success');
 
     // If user gave a corrected place and it geocoded cleanly, jump the map to their true spot!
     if (payload.entry?.actualLat && payload.entry?.actualLon) {

@@ -15,6 +15,11 @@ import {
   retrieveRelevantTrainingMemory,
   formatTrainingLessonsForPrompt
 } from './training-store.js';
+import {
+  retrieveRelevantPassiveKnowledge,
+  formatPassiveKnowledgeForPrompt,
+  buildGoogleStreetViewUrl
+} from './passive-learner.js';
 import { validateOllamaBaseUrl } from './security.js';
 import {
   BRAND_FORENSIC_PROMPT_BLOCK,
@@ -570,13 +575,103 @@ export async function analyzePhotoVisually(
 function refreshCandidateMetrics(candidates = []) {
   return candidates.map((cand, idx) => {
     const metrics = computePrecisionMetrics(cand.radiusKm, cand.precisionTier, Boolean(cand.grounding?.verified));
+    const streetViewUrl = (typeof cand.lat === 'number' && typeof cand.lon === 'number')
+      ? buildGoogleStreetViewUrl(cand.lat, cand.lon)
+      : null;
     return {
       ...cand,
       rank: idx + 1,
       ...metrics,
+      streetViewUrl,
       confidencePct: Math.round((cand.confidence || 0) * 100)
     };
   });
+}
+
+/**
+ * Applies collective community training directly onto candidate scores & alternatives so
+ * when ANY user corrects a false branch (e.g. Greenwich -> Loughton), EVERY user benefits!
+ */
+function applyCollectiveMemoryAdjustment(candidates = [], lessons = [], matchedBrands = []) {
+  if (!Array.isArray(candidates) || candidates.length === 0 || !Array.isArray(lessons) || lessons.length === 0) {
+    return candidates;
+  }
+
+  const brandNames = new Set((matchedBrands || []).map((b) => String(b.name || b).toLowerCase()));
+  const adjusted = candidates.map((c) => ({ ...c }));
+
+  for (const cand of adjusted) {
+    const candLabel = `${cand.placeName || ''} ${cand.streetAddress || ''} ${cand.city || ''}`.toLowerCase();
+    for (const lesson of lessons) {
+      const sharesBrand = !lesson.brands?.length
+        || lesson.brands.some((b) => brandNames.has(String(b).toLowerCase()));
+      if (!sharesBrand) continue;
+
+      // 1. Boost if this candidate matches a collectively confirmed / corrected actual location
+      const matchesActualCoords = (
+        typeof cand.lat === 'number' && typeof cand.lon === 'number'
+        && typeof lesson.actualLat === 'number' && typeof lesson.actualLon === 'number'
+        && haversineKm(cand.lat, cand.lon, lesson.actualLat, lesson.actualLon) <= 0.45
+      );
+      const actualName = String(lesson.actualPlace || (lesson.verdict === 'correct' ? lesson.predictedPlace : '') || '').toLowerCase();
+      const matchesActualName = actualName.length >= 4 && candLabel.includes(actualName.split(',')[0].trim());
+
+      if ((lesson.verdict === 'correct' || lesson.actualPlace) && (matchesActualCoords || matchesActualName)) {
+        const boost = Math.min(0.14, 0.06 + (lesson.consensusCount || 1) * 0.02);
+        cand.confidence = Math.min(0.99, Number(((cand.confidence || 0.6) + boost).toFixed(2)));
+        cand.collectiveTrained = true;
+        cand.collectiveVotes = (cand.collectiveVotes || 0) + (lesson.consensusCount || 1);
+      }
+
+      // 2. Penalize if this candidate matches a collectively marked WRONG guess (e.g. Greenwich decoy!)
+      if (lesson.verdict === 'wrong' && !matchesActualCoords && !matchesActualName) {
+        const wrongCoords = (
+          typeof cand.lat === 'number' && typeof cand.lon === 'number'
+          && typeof lesson.predictedLat === 'number' && typeof lesson.predictedLon === 'number'
+          && haversineKm(cand.lat, cand.lon, lesson.predictedLat, lesson.predictedLon) <= 0.45
+        );
+        const wrongName = String(lesson.predictedPlace || '').toLowerCase();
+        const matchesWrongName = wrongName.length >= 5 && candLabel.includes(wrongName.split(',')[0].trim());
+        if (wrongCoords || matchesWrongName) {
+          cand.confidence = Math.max(0.18, Number(((cand.confidence || 0.6) - 0.18).toFixed(2)));
+          cand.collectiveWarning = `Community trained: previously misidentified here (actual was "${lesson.actualPlace || 'elsewhere'}").`;
+        }
+      }
+    }
+  }
+
+  // 3. If a collective correction points to a real alternative branch with coordinates not yet listed, add it!
+  for (const lesson of lessons) {
+    if (adjusted.length >= 5) break;
+    if ((lesson.verdict !== 'wrong' && lesson.verdict !== 'imprecise') || !lesson.actualPlace) continue;
+    if (typeof lesson.actualLat !== 'number' || typeof lesson.actualLon !== 'number') continue;
+    const sharesBrand = lesson.brands?.some((b) => brandNames.has(String(b).toLowerCase()));
+    if (!sharesBrand) continue;
+
+    const alreadyListed = adjusted.some((c) => (
+      typeof c.lat === 'number' && typeof c.lon === 'number'
+      && haversineKm(c.lat, c.lon, lesson.actualLat, lesson.actualLon) <= 0.6
+    ));
+    if (!alreadyListed) {
+      adjusted.push(normalizeCandidate({
+        rank: adjusted.length + 1,
+        precisionTier: 'exact_poi_or_address',
+        placeName: lesson.actualPlace,
+        countryCode: lesson.actualCountryCode || adjusted[0]?.countryCode || null,
+        lat: lesson.actualLat,
+        lon: lesson.actualLon,
+        radiusKm: 0.15,
+        confidence: Math.min(0.86, Number((0.68 + (lesson.consensusCount || 1) * 0.04).toFixed(2))),
+        reasoning: `Suggested by collective community training (${lesson.consensusCount || 1} report${(lesson.consensusCount || 1) === 1 ? '' : 's'})${lesson.userNote ? `: ${lesson.userNote}` : '.'}`
+      }, adjusted.length));
+      adjusted[adjusted.length - 1].collectiveTrained = true;
+      adjusted[adjusted.length - 1].collectiveVotes = lesson.consensusCount || 1;
+    }
+  }
+
+  // Re-sort by confidence when collective warning demoted #1 or boosted a verified branch
+  adjusted.sort((a, b) => (b.confidence || 0) - (a.confidence || 0));
+  return refreshCandidateMetrics(adjusted.slice(0, 5));
 }
 
 /**
@@ -635,6 +730,7 @@ export async function runForensicVisualPipeline({
   overrideConfig = {},
   analysisDepth = 'deep',
   trainingStorePath = null,
+  passiveKnowledgePath = null,
   fetchImpl = fetch,
   groundingFetchImpl = fetch
 }) {
@@ -676,14 +772,24 @@ export async function runForensicVisualPipeline({
 
   const pass1Parsed = parseVisionResponse(pass1Call.rawText);
 
-  // Retrieve targeted user-trained corrections matching the brands/country/text detected in Pass 1!
-  const targetedLessons = await retrieveRelevantTrainingMemory({
-    brands: (pass1Parsed.matchedBrands || []).map((b) => b.name),
-    countryCode: pass1Parsed.candidates[0]?.countryCode || null,
-    textSnippets: pass1Parsed.languageAndText?.detectedText || [],
-    summary: pass1Parsed.summary || ''
-  }, 5, trainingStorePath);
+  // Retrieve collective user-trained corrections AND passively learned street-level profiles!
+  const [targetedLessons, passiveProfiles] = await Promise.all([
+    retrieveRelevantTrainingMemory({
+      brands: (pass1Parsed.matchedBrands || []).map((b) => b.name),
+      countryCode: pass1Parsed.candidates[0]?.countryCode || null,
+      textSnippets: pass1Parsed.languageAndText?.detectedText || [],
+      summary: pass1Parsed.summary || ''
+    }, 5, trainingStorePath),
+    retrieveRelevantPassiveKnowledge({
+      brands: (pass1Parsed.matchedBrands || []).map((b) => b.name),
+      countryCode: pass1Parsed.candidates[0]?.countryCode || null,
+      textSnippets: pass1Parsed.languageAndText?.detectedText || [],
+      lat: pass1Parsed.candidates[0]?.lat ?? null,
+      lon: pass1Parsed.candidates[0]?.lon ?? null
+    }, 4, passiveKnowledgePath)
+  ]);
   const targetedLessonsBlock = formatTrainingLessonsForPrompt(targetedLessons);
+  const passiveKnowledgeBlock = formatPassiveKnowledgeForPrompt(passiveProfiles);
 
   // Stage 2: Run Ground-Truth Pinpointing + Live Web Research (Wikipedia, Similar Locations, OSM Context, Wikimedia Ref Photo) IN PARALLEL
   const [groundedStage, webResearch] = await Promise.all([
@@ -793,7 +899,8 @@ export async function runForensicVisualPipeline({
           ? `WIKIPEDIA WEB SEARCH SNIPPETS:\n${wikiLines.join('\n')}`
           : null,
         targetedLessonsBlock || null,
-        'Re-inspect the user photo carefully against ALL real-world web/OSM evidence and user-trained lessons above. Reject any wrong famous branch (like Greenwich when surroundings do not match!), switch to a verified matching branch if proven, OR if uncertain return 3-5 DIFFERENT plausible locations (rank 1 = honest General Area or top candidate, ranks 2-5 = distinct alternative places). Return complete final strict JSON.'
+        passiveKnowledgeBlock || null,
+        'Re-inspect the user photo carefully against ALL real-world web/OSM evidence, passive street-level profiles, and shared collective user-trained lessons above. Reject any wrong famous branch (like Greenwich when surroundings do not match!), switch to a verified matching branch if proven, OR if uncertain return 3-5 DIFFERENT plausible locations (rank 1 = honest General Area or top candidate, ranks 2-5 = distinct alternative places). Return complete final strict JSON.'
       ].filter(Boolean).join('\n\n');
 
       const pass2Call = await callVisionModel({
@@ -846,7 +953,12 @@ export async function runForensicVisualPipeline({
     }
   }
 
-  // Guarantee multiple distinct possibilities whenever exact pinpoint is uncertain!
+  // Apply collective cross-user training boosts/penalties + guarantee diverse alternatives!
+  finalResult.candidates = applyCollectiveMemoryAdjustment(
+    finalResult.candidates,
+    targetedLessons,
+    finalResult.matchedBrands || pass1Parsed.matchedBrands || []
+  );
   finalResult.candidates = ensureDiverseAlternatives(finalResult.candidates, webResearch.similarLocations);
 
   const anyGrounded = finalResult.candidates.some((c) => c.grounding?.verified);
@@ -864,6 +976,8 @@ export async function runForensicVisualPipeline({
       webSimilarCount: webResearch.similarLocations.length,
       wikimediaRefChecked: publicRefPhotos.length,
       trainingLessonsApplied: targetedLessons.length,
+      passiveProfilesApplied: passiveProfiles.length,
+      collectiveTrainingActive: true,
       durationMs: Date.now() - startedAt
     },
     webResearch: {
@@ -918,6 +1032,7 @@ export async function chatResearchWithLightGemini({
   photoAnalysis = null,
   overrideConfig = {},
   trainingStorePath = null,
+  passiveKnowledgePath = null,
   fetchImpl = fetch,
   groundingFetchImpl = fetch
 }) {
@@ -934,12 +1049,21 @@ export async function chatResearchWithLightGemini({
     ? { ...baseConfig, model: overrideConfig?.lightModel || LIGHT_GEMINI_MODEL }
     : baseConfig;
 
-  const relevantLessons = await retrieveRelevantTrainingMemory({
-    brands: (photoAnalysis?.matchedBrands || []).map((b) => b.name),
-    countryCode: photoAnalysis?.candidates?.[0]?.countryCode || null,
-    textSnippets: [userMsg, ...(photoAnalysis?.languageAndText?.detectedText || [])],
-    summary: photoAnalysis?.summary || ''
-  }, 4, trainingStorePath);
+  const [relevantLessons, passiveProfiles] = await Promise.all([
+    retrieveRelevantTrainingMemory({
+      brands: (photoAnalysis?.matchedBrands || []).map((b) => b.name),
+      countryCode: photoAnalysis?.candidates?.[0]?.countryCode || null,
+      textSnippets: [userMsg, ...(photoAnalysis?.languageAndText?.detectedText || [])],
+      summary: photoAnalysis?.summary || ''
+    }, 5, trainingStorePath),
+    retrieveRelevantPassiveKnowledge({
+      brands: (photoAnalysis?.matchedBrands || []).map((b) => b.name),
+      countryCode: photoAnalysis?.candidates?.[0]?.countryCode || null,
+      textSnippets: [userMsg, ...(photoAnalysis?.languageAndText?.detectedText || [])],
+      lat: photoAnalysis?.candidates?.[0]?.lat ?? null,
+      lon: photoAnalysis?.candidates?.[0]?.lon ?? null
+    }, 3, passiveKnowledgePath)
+  ]);
 
   const historyLines = (Array.isArray(history) ? history.slice(-6) : [])
     .map((turn) => `${turn.role === 'assistant' ? 'ASSISTANT' : 'USER'}: ${String(turn.text || '').slice(0, 400)}`);
@@ -961,6 +1085,7 @@ export async function chatResearchWithLightGemini({
       similarLocations: (photoAnalysis.webResearch?.similarLocations || []).slice(0, 5).map((s) => s.formattedLabel)
     })}` : null,
     formatTrainingLessonsForPrompt(relevantLessons) || null,
+    formatPassiveKnowledgeForPrompt(passiveProfiles) || null,
     historyLines.length > 0 ? `CONVERSATION HISTORY:\n${historyLines.join('\n')}` : null,
     `USER QUESTION / CLUE:\n${userMsg}`
   ].filter(Boolean).join('\n\n');
