@@ -1,6 +1,7 @@
 import { haversineKm } from './astronomy.js';
 import { buildCoordinateDetails } from './extractor.js';
 import { countryCodeToFlag } from './geocoder.js';
+import { BRAND_DATABASE } from './brand-intelligence.js';
 
 const PHOTON_BASE = 'https://photon.komoot.io/api/';
 const WIKIPEDIA_BASE = 'https://en.wikipedia.org/w/api.php';
@@ -167,6 +168,64 @@ export async function queryWikipediaGeo(query, fetchImpl = fetch) {
   } catch {
     return [];
   }
+}
+
+const BROAD_METRO_NAMES = new Set([
+  'london', 'greater london', 'england', 'scotland', 'wales', 'uk', 'united kingdom', 'britain',
+  'great britain', 'ireland', 'manchester', 'greater manchester', 'birmingham', 'leeds', 'glasgow',
+  'liverpool', 'bristol', 'edinburgh', 'new york', 'los angeles', 'chicago', 'paris', 'berlin',
+  'tokyo', 'sydney', 'melbourne', 'toronto', 'amsterdam', 'madrid', 'rome', 'usa', 'united states',
+  'australia', 'canada', 'germany', 'france', 'netherlands', 'spain', 'italy', 'japan', 'supermarket',
+  'store', 'shop', 'local', 'express', 'extra', 'metro', 'superstore', 'daily', 'food', 'foodhall',
+  'pharmacy', 'bakery', 'coffee', 'station', 'branch', 'high', 'street', 'road'
+]);
+
+const GENERIC_CHAIN_ALIASES = new Set([
+  ...BRAND_DATABASE.flatMap((b) => [b.name.toLowerCase(), ...b.aliases.map((a) => a.toLowerCase())]),
+  "mcdonald's", 'mcdonalds', 'starbucks', 'kfc', 'subway', 'burger king', 'domino', 'shell', 'bp', 'esso', 'texaco', 'ikea', 'zara', 'h&m'
+]);
+
+/**
+ * Returns true if the candidate's placeName refers to a multi-branch retail chain
+ * (like "Sainsbury's", "Sainsbury's London", "Tesco Express", "Greggs") WITHOUT a
+ * specific street address, house number, postcode, or non-metro town/suburb disambiguator.
+ * Prevents false-snapping generic chain photos to whichever branch sits near a rough center!
+ */
+export function isGenericChainCandidate(cand = {}) {
+  const placeLower = String(cand.placeName || '').trim().toLowerCase();
+  if (!placeLower) return false;
+
+  let matchedChainAlias = null;
+  for (const alias of GENERIC_CHAIN_ALIASES) {
+    if (alias.length < 3) continue;
+    if (placeLower === alias || placeLower.includes(alias)) {
+      if (!matchedChainAlias || alias.length > matchedChainAlias.length) {
+        matchedChainAlias = alias;
+      }
+    }
+  }
+  if (!matchedChainAlias) return false;
+
+  // If the candidate has an explicit street address or postcode, it IS disambiguated!
+  if (cand.streetAddress && String(cand.streetAddress).trim().length >= 4) {
+    return false;
+  }
+
+  // Strip the chain name + broad metro words from placeName and city; if a specific town/suburb remains
+  // (e.g. "Loughton", "Clapham", "Epping", "Brixton"), it IS branch-specific!
+  const remainderPlace = placeLower.replace(matchedChainAlias, ' ');
+  const placeSpecTokens = tokenize(remainderPlace).filter((t) => t.length >= 3 && !BROAD_METRO_NAMES.has(t));
+  if (placeSpecTokens.length > 0) {
+    return false;
+  }
+
+  const cityTokens = tokenize(cand.city).filter((t) => t.length >= 3 && !BROAD_METRO_NAMES.has(t));
+  if (cityTokens.length > 0) {
+    return false;
+  }
+
+  // Generic chain with only a broad metro/country (e.g. "Sainsbury's" + "London") — DO NOT blindly snap!
+  return true;
 }
 
 function isSpecificTier(tier) {
@@ -460,8 +519,13 @@ export async function groundVisionCandidates(candidates = [], fetchImpl = fetch,
     scoredHits.sort((a, b) => b.score - a.score || (a.distKm ?? 999) - (b.distKm ?? 999));
     const topHits = scoredHits.slice(0, 4);
     const best = topHits[0];
+    const isGenericChain = isGenericChainCandidate(cand);
+    const hasCoLocationProof = best?.osmValue === 'co_located_brands';
 
-    if (best && best.score >= 5.5) {
+    // CRITICAL ANTI-FALSE-SNAP GUARD:
+    // Never snap a generic multi-branch chain (like "Sainsbury's" in "London") to a random nearby branch
+    // (like Greenwich) unless we have specific street/town/suburb disambiguation or multi-store intersection proof!
+    if (best && best.score >= 5.5 && (!isGenericChain || hasCoLocationProof)) {
       return {
         candidate: {
           ...applyGroundingSnap(cand, best),
@@ -475,6 +539,7 @@ export async function groundVisionCandidates(candidates = [], fetchImpl = fetch,
     return {
       candidate: {
         ...cand,
+        genericChainGuardTriggered: isGenericChain,
         groundingScore: best?.score ?? 0,
         groundingHits: topHits
       },

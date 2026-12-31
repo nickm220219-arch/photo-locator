@@ -20,7 +20,7 @@ import {
   computePrecisionMetrics,
   matchDetectedBrands
 } from '../src/brand-intelligence.js';
-import { groundVisionCandidates } from '../src/grounding.js';
+import { groundVisionCandidates, isGenericChainCandidate } from '../src/grounding.js';
 import {
   analyzePhotoVisually,
   runForensicVisualPipeline,
@@ -673,4 +673,206 @@ test('recognizes UK & global store logos (Sainsbury\'s, Tesco, Greggs, Boots, Bo
   assert.equal(coGrounded.candidates[0].grounding?.verified, true);
   assert.match(coGrounded.candidates[0].grounding.source, /Multi-Store Intersection/);
   assert.equal(coGrounded.candidates[0].streetAddress, 'Piccadilly 47');
+});
+
+test('prevents false-snapping generic Sainsbury\'s to Greenwich and uses web research + Wikimedia ref photos to verify Loughton', async () => {
+  // 1. Generic "Sainsbury's" in "London" without specific street/town MUST NOT false-snap to Greenwich!
+  const genericSb = {
+    rank: 1,
+    precisionTier: 'city',
+    placeName: "Sainsbury's",
+    city: 'London',
+    country: 'United Kingdom',
+    countryCode: 'GB',
+    lat: 51.50,
+    lon: 0.00,
+    radiusKm: 25,
+    confidence: 0.85,
+    searchQueries: ["Sainsbury's London"]
+  };
+  assert.equal(isGenericChainCandidate(genericSb), true);
+
+  const mockPhotonBranches = async (url) => {
+    if (url.includes('photon.komoot.io')) {
+      return {
+        ok: true,
+        async json() {
+          return {
+            type: 'FeatureCollection',
+            features: [
+              {
+                type: 'Feature',
+                geometry: { coordinates: [0.0133, 51.4911] },
+                properties: { name: "Sainsbury's", street: "Bugsby's Way", city: 'London', district: 'Greenwich', postcode: 'SE10 0QJ', country: 'United Kingdom', countrycode: 'GB', osm_key: 'shop' }
+              },
+              {
+                type: 'Feature',
+                geometry: { coordinates: [0.0545, 51.6431] },
+                properties: { name: "Sainsbury's", street: 'Old Station Road', city: 'Loughton', district: 'Loughton', postcode: 'IG10 4PE', country: 'United Kingdom', countrycode: 'GB', osm_key: 'shop' }
+              }
+            ]
+          };
+        }
+      };
+    }
+    if (url.includes('en.wikipedia.org')) {
+      return {
+        ok: true,
+        async json() {
+          return {
+            query: {
+              search: [
+                { title: 'Loughton', snippet: 'Old Station Road features a large <span>Sainsbury</span> supermarket near Loughton station.' }
+              ],
+              pages: {}
+            }
+          };
+        }
+      };
+    }
+    if (url.includes('overpass-api.de')) {
+      return {
+        ok: true,
+        async json() {
+          return {
+            elements: [
+              { tags: { highway: 'primary', name: "Bugsby's Way" } },
+              { tags: { shop: 'furniture', name: 'IKEA Greenwich' } }
+            ]
+          };
+        }
+      };
+    }
+    if (url.includes('commons.wikimedia.org')) {
+      return {
+        ok: true,
+        async json() {
+          return {
+            query: {
+              pages: {
+                1001: {
+                  title: 'File:Greenwich Sainsbury Millennium.jpg',
+                  coordinates: [{ lat: 51.4911, lon: 0.0133 }],
+                  imageinfo: [{ thumburl: 'https://thumb.wikimedia.org/mock-greenwich.jpg', mime: 'image/jpeg', descriptionurl: 'https://commons.wikimedia.org/wiki/File:Greenwich_Sainsbury_Millennium.jpg' }]
+                }
+              }
+            }
+          };
+        }
+      };
+    }
+    if (url.includes('mock-greenwich.jpg')) {
+      return {
+        ok: true,
+        headers: { get: () => 'image/jpeg' },
+        async arrayBuffer() {
+          return createStrippedJpeg(64, 64, [200, 100, 40]).buffer;
+        }
+      };
+    }
+    return { ok: true, async json() { return {}; } };
+  };
+
+  // Generic Sainsbury's London must NOT auto-snap to Greenwich!
+  const noFalseSnap = await groundVisionCandidates([genericSb], mockPhotonBranches);
+  assert.equal(Boolean(noFalseSnap.candidates[0].grounding?.verified), false);
+  assert.equal(noFalseSnap.candidates[0].genericChainGuardTriggered, true);
+
+  // Specific Sainsbury's Loughton on Old Station Road IS disambiguated and snaps cleanly!
+  const specificLoughton = {
+    ...genericSb,
+    placeName: "Sainsbury's Loughton",
+    streetAddress: 'Old Station Road',
+    city: 'Loughton',
+    lat: 51.64,
+    lon: 0.05,
+    searchQueries: ["Sainsbury's Loughton Old Station Road"]
+  };
+  assert.equal(isGenericChainCandidate(specificLoughton), false);
+  const snappedLoughton = await groundVisionCandidates([specificLoughton], mockPhotonBranches);
+  assert.equal(snappedLoughton.candidates[0].grounding?.verified, true);
+  assert.equal(snappedLoughton.candidates[0].streetAddress, 'Old Station Road');
+
+  // Full 2-pass Web-Grounded Visual Fact-Check: Pass 1 guesses Greenwich -> Pass 2 receives OSM surroundings (IKEA/Bugsby's Way),
+  // Wikimedia ref photo, Wikipedia snippet & Similar Locations (including Loughton) -> switches to Loughton!
+  let passNum = 0;
+  const mockVision = async (_url, opts) => {
+    passNum++;
+    const body = JSON.parse(opts.body);
+    if (passNum === 1) {
+      return {
+        ok: true,
+        async json() {
+          return {
+            candidates: [{
+              content: {
+                parts: [{
+                  text: JSON.stringify({
+                    summary: "Sainsbury's store possibly in Greenwich.",
+                    webSearchQueries: ["Sainsbury's Loughton Old Station Road"],
+                    detectedBrands: [{ name: "Sainsbury's", logoOrVisualCue: 'Orange signage', footprintRegion: 'UK' }],
+                    candidates: [{
+                      rank: 1, precisionTier: 'exact_poi_or_address', placeName: "Sainsbury's Greenwich",
+                      city: 'London', country: 'United Kingdom', countryCode: 'GB',
+                      lat: 51.4911, lon: 0.0133, radiusKm: 1, confidence: 0.72,
+                      searchQueries: ["Sainsbury's London"]
+                    }]
+                  })
+                }]
+              }
+            }]
+          };
+        }
+      };
+    }
+
+    // Verify Pass 2 received BOTH the user photo + Wikimedia ref photo AND OSM surroundings + Similar Locations!
+    const textPrompt = body.contents[0].parts[0].text;
+    assert.match(textPrompt, /IKEA Greenwich/);
+    assert.match(textPrompt, /Old Station Road/);
+    assert.match(textPrompt, /Wikimedia Commons street-level reference photo/i);
+    assert.equal(body.contents[0].parts.length, 3); // 1 text + 1 user img + 1 Wikimedia ref img
+
+    return {
+      ok: true,
+      async json() {
+        return {
+          candidates: [{
+            content: {
+              parts: [{
+                text: JSON.stringify({
+                  summary: "Rejected Greenwich (no IKEA/Bugsby's Way match); verified Sainsbury's Loughton on Old Station Road.",
+                  detectedBrands: [{ name: "Sainsbury's", logoOrVisualCue: 'Orange signage', footprintRegion: 'UK' }],
+                  candidates: [{
+                    rank: 1, precisionTier: 'exact_poi_or_address', placeName: "Sainsbury's Loughton",
+                    streetAddress: 'Old Station Road', city: 'Loughton', country: 'United Kingdom', countryCode: 'GB',
+                    lat: 51.6431, lon: 0.0545, radiusKm: 0.04, confidence: 0.94,
+                    searchQueries: ["Sainsbury's Loughton Old Station Road"],
+                    reasoning: 'Matches Loughton Old Station Road branch from web & OSM research; Greenwich ruled out.'
+                  }]
+                })
+              }]
+            }
+          }]
+        };
+      }
+    };
+  };
+
+  const img = { buffer: createStrippedJpeg(64, 64, [240, 108, 0]), mimeType: 'image/jpeg' };
+  const pipelineRes = await runForensicVisualPipeline({
+    primaryImage: img,
+    overrideConfig: { provider: 'gemini', apiKey: 'test-key' },
+    analysisDepth: 'deep',
+    fetchImpl: mockVision,
+    groundingFetchImpl: mockPhotonBranches
+  });
+
+  assert.equal(passNum, 2);
+  assert.equal(pipelineRes.candidates[0].placeName, "Sainsbury's Loughton");
+  assert.equal(pipelineRes.candidates[0].streetAddress, 'Old Station Road');
+  assert.ok(pipelineRes.webResearch.similarLocations.length >= 2);
+  assert.ok(pipelineRes.webResearch.wikipediaSnippets.length >= 1);
+  assert.equal(pipelineRes.webResearch.referencePhotos.length, 1);
+  assert.equal(pipelineRes.webResearch.referencePhotos[0].buffer, undefined, 'Raw buffer must not be serialized in API response');
 });

@@ -1,7 +1,12 @@
 import { countryCodeToFlag } from './geocoder.js';
 import { buildCoordinateDetails } from './extractor.js';
 import { haversineKm } from './astronomy.js';
-import { groundVisionCandidates, applyGroundingSnap } from './grounding.js';
+import {
+  groundVisionCandidates,
+  applyGroundingSnap,
+  isGenericChainCandidate
+} from './grounding.js';
+import { runWebResearchForCandidates } from './web-research.js';
 import { validateOllamaBaseUrl } from './security.js';
 import {
   BRAND_FORENSIC_PROMPT_BLOCK,
@@ -53,12 +58,17 @@ Examine EVERY macro and micro visual detail across all provided frames/crops bef
 6. Nature, Terrain & Geology: specific plant/tree genera (eucalyptus, olive, cypress, birch, Scots pine, coconut/date palm), grass seasonality, soil color (red outback, tropical laterite, volcanic, limestone), mountain/coastal geomorphology.
 7. Landmarks & Cultural Cues: monuments, towers, church spires, transit liveries, bicycles, pedestrian clothing.
 8. Systematic Elimination & Honest General-Area Precision: narrow Continent -> Country -> City/Region -> Street/Exact Building, ruling out look-alike countries ("false friends").
-   - CRITICAL HONESTY RULE: If the exact building or street CANNOT be determined from the image (e.g. a generic UK high-street aisle, a Sainsbury's/Tesco carrier bag indoors, or a residential brick street with no readable street plaque), DO NOT invent a fake street address! Instead, set precisionTier to 'city', 'region', or 'country', give the accurate generalArea (e.g. "Greater London, UK", "Northern England, UK", or "United Kingdom (Nationwide)"), and set radiusKm realistically (e.g. 15–35 km for a metro area, 80–150 km for a region, 320 km for UK nationwide) so the app can compute the exact spatial precision percentage honestly.
+   - CRITICAL HONESTY & ANTI-FAMOUS-BRANCH RULE:
+     * NEVER default to a famous flagship branch of a retail chain (such as Sainsbury's Greenwich Millennium, Sainsbury's Camden, or Oxford Street) unless you see unmistakable visual proof of THAT exact branch (e.g., its exact road name, nearby landmark like IKEA/Odeon IMAX, or unique verified architecture)!
+     * Chain stores like Sainsbury's, Tesco, Asda, Morrisons, Greggs, and Boots have hundreds of look-alike branches across the UK (e.g. Loughton, Chingford, Ilford, Greenwich, Clapham, etc.).
+     * If the exact town/street/station/neighboring shop IS readable or uniquely identifiable, put it in streetAddress, searchQueries, and webSearchQueries.
+     * If the exact branch CANNOT be proven with certainty from the pixels alone, DO NOT guess a random branch! Set precisionTier to 'city', 'region', or 'country', give the true generalArea (e.g. "Northeast London / Essex Border, UK" or "Greater London Area, UK" or "United Kingdom"), set radiusKm realistically, and provide descriptive webSearchQueries (e.g. "Sainsbury's Loughton Old Station Road", "Sainsbury's red brick canopy Essex London") so our live web researcher can look up matching & similar branches!
 ${BRAND_FORENSIC_PROMPT_BLOCK}
 
 Return STRICT JSON only (no markdown prose outside JSON) matching this exact schema:
 {
   "summary": "Concise 1-2 sentence synthesis of the location (or general area) and strongest visual proof.",
+  "webSearchQueries": ["1 to 3 web/Wikipedia/OSM search queries combining visible store/landmark names + architectural features + town/region clues to research similar locations"],
   "detectedBrands": [
     {
       "name": "Exact store/brand/organization name (e.g. Sainsbury's, Tesco Express, Greggs, Boots, TfL)",
@@ -146,16 +156,18 @@ Return STRICT JSON only (no markdown prose outside JSON) matching this exact sch
   ]
 }`;
 
-const VERIFICATION_SYSTEM_PROMPT = `You are a senior forensic geolocation verifier performing Pass 2 quality control.
-You are given the original photo (plus any high-resolution detail crops) alongside:
+const VERIFICATION_SYSTEM_PROMPT = `You are a senior forensic geolocation verifier performing Pass 2 Web & Visual Fact-Checking.
+You are given the user's photo (plus any high-res detail crops) alongside:
 1. Pass 1's initial visual geolocation hypothesis and OCR readings.
-2. Real-world OpenStreetMap (Photon) and Wikipedia geographic records retrieved near Pass 1's candidates.
+2. Live web research results: OpenStreetMap (Photon) records, Similar Candidate Branches across the region, Wikipedia web snippets, and the REAL surrounding streets, transit stations, and neighboring shops around Pass 1's top candidates.
+3. Optionally, a REAL geotagged Wikimedia Commons street-level reference photo taken at Candidate #1's coordinates (if provided, it is always the FINAL image attached).
 
-Your job:
-- Re-examine the photo pixels carefully to verify or correct Pass 1 against real-world ground truth.
-- Pay special attention to misread house numbers (e.g. '141' vs '341' or '741'), exact street names, shop signs, facade widths, driving side, plug sockets, or architectural mismatches.
-- If one of the real-world OpenStreetMap/Wikipedia records clearly matches the exact building/venue/landmark in the photo, adopt its exact verified street address, house number, and exact coordinates (lat, lon) and set radiusKm appropriately (e.g. 0.03 for an exact building/shop).
-- If NONE of the real-world records match what is actually visible in the photo, reject those records and refine Pass 1 honestly without inventing false precision.
+CRITICAL VERIFICATION RULES:
+- Compare the user's photo carefully against the real-world surrounding context AND any Wikimedia reference photo!
+- Example of catching a famous-branch trap: if Pass 1 guessed "Sainsbury's Greenwich", check the real OSM surroundings for Greenwich (e.g. Bugsby's Way, IKEA, Charlton Retail Park) and any reference photo. If the user's photo shows a suburban town street / different facade / different car park that does NOT match Greenwich, REJECT Greenwich immediately!
+- Check all Similar Locations & Wikipedia snippets retrieved from the web — if a different branch (e.g. Loughton Old Station Road) clearly matches the photo's clues/surroundings, select that verified branch and adopt its exact coordinates!
+- If multiple similar branches could match and NONE can be 100% proven from the pixels, DO NOT force a wrong exact branch! Instead, set rank 1 to the honest General Area (e.g. "Greater London / Essex Border Area, UK") with a realistic radiusKm (so precisionPct accurately reflects general-area uncertainty), and list the top plausible specific branches in candidates #2/#3 or reasoning!
+- Also fix any misread OCR digits (e.g. '141' vs '341') when OSM records clearly match the exact unique storefront.
 - Return the complete updated analysis in the EXACT same strict JSON schema as Pass 1.`;
 
 export function detectConfiguredProvider(override = {}) {
@@ -336,6 +348,9 @@ export function parseVisionResponse(rawText) {
 
   const baseResult = {
     summary: typeof parsed?.summary === 'string' ? parsed.summary : '',
+    webSearchQueries: Array.isArray(parsed?.webSearchQueries)
+      ? parsed.webSearchQueries.filter((q) => typeof q === 'string' && q.trim()).slice(0, 4)
+      : [],
     detectedBrands: Array.isArray(parsed?.detectedBrands) ? parsed.detectedBrands : [],
     deductionChain: parsed?.deductionChain || null,
     sunAndAstronomy: parsed?.sunAndAstronomy || null,
@@ -597,12 +612,21 @@ export async function runForensicVisualPipeline({
 
   const pass1Parsed = parseVisionResponse(pass1Call.rawText);
 
-  // Stage 2: Ground-Truth Lookup on OpenStreetMap Photon + Overpass Multi-Store + Wikipedia
-  const groundedStage = await groundVisionCandidates(
-    pass1Parsed.candidates,
-    groundingFetchImpl,
-    pass1Parsed.matchedBrands
-  );
+  // Stage 2: Run Ground-Truth Pinpointing + Live Web Research (Wikipedia, Similar Locations, OSM Context, Wikimedia Ref Photo) IN PARALLEL
+  const [groundedStage, webResearch] = await Promise.all([
+    groundVisionCandidates(
+      pass1Parsed.candidates,
+      groundingFetchImpl,
+      pass1Parsed.matchedBrands
+    ),
+    runWebResearchForCandidates({
+      candidates: pass1Parsed.candidates,
+      matchedBrands: pass1Parsed.matchedBrands,
+      webSearchQueries: pass1Parsed.webSearchQueries,
+      fetchImpl: groundingFetchImpl
+    })
+  ]);
+
   let finalResult = {
     ...pass1Parsed,
     candidates: refreshCandidateMetrics(groundedStage.candidates)
@@ -610,26 +634,54 @@ export async function runForensicVisualPipeline({
   let passesRun = 1;
   let finalModel = pass1Call.usedModel;
 
-  // Smart Fast-Skip: If Stage 2 already locked a high-confidence, unambiguous OSM match (score >= 11 and snapped <= 40m),
-  // skip Pass 2 to return in ~3-5s! Run Pass 2 whenever OCR digits/addresses differed, competing hits exist, or confidence < 0.85.
   const topCand = finalResult.candidates[0];
   const topConf = topCand?.confidence ?? 0;
+  const topIsChainStore = Boolean(topCand && (isGenericChainCandidate(topCand) || (pass1Parsed.matchedBrands || []).length > 0));
+
+  // Smart Fast-Skip: ONLY skip Pass 2 for a non-chain, uniquely named venue that OSM locked within <=40m!
+  // Always run Pass 2 verification when a multi-branch store/chain is present OR web research found surrounding context/reference photos/similar locations!
   const alreadyUnambiguouslyLocked = Boolean(
-    topCand?.grounding?.verified
+    !topIsChainStore
+    && topCand?.grounding?.verified
     && (topCand.groundingScore || 0) >= 11
     && (topCand.grounding.snappedDistanceKm ?? 1) <= 0.04
     && topConf >= 0.92
+    && webResearch.referencePhotos.length === 0
   );
+
+  const hasWebEvidenceToVerify = groundedStage.allHits.length > 0
+    || webResearch.similarLocations.length > 0
+    || webResearch.wikipediaSnippets.length > 0
+    || webResearch.nearbyContexts.length > 0
+    || webResearch.referencePhotos.length > 0;
 
   const shouldRunPass2 = analysisDepth !== 'fast'
     && !alreadyUnambiguouslyLocked
-    && (groundedStage.allHits.length > 0 || (finalResult.candidates.length > 0 && topConf < 0.85));
+    && (hasWebEvidenceToVerify || topIsChainStore || (finalResult.candidates.length > 0 && topConf < 0.85));
 
   if (shouldRunPass2) {
     try {
       const hitLines = groundedStage.allHits.slice(0, 6).map((h, i) => (
         `[${i + 1}] ${h.source}: "${h.formattedLabel}" -> lat=${h.lat}, lon=${h.lon} (house=${h.housenumber || 'n/a'}, street=${h.street || 'n/a'}, country=${h.countryCode || 'n/a'}, dist=${h.distKm ?? '?'}km)`
       ));
+
+      const similarLines = webResearch.similarLocations.slice(0, 6).map((s, i) => (
+        `[S${i + 1}] "${s.formattedLabel}" -> lat=${s.lat}, lon=${s.lon} (dist=${s.distKm ?? '?'}km)`
+      ));
+
+      const contextLines = webResearch.nearbyContexts.map((ctx) => (
+        `Around Candidate #${ctx.rank} ("${ctx.placeName}"): Streets=[${ctx.nearbyStreets.join(', ') || 'none'}]; Stations=[${ctx.nearbyStations.join(', ') || 'none'}]; Neighboring Shops=[${ctx.nearbyShops.join(', ') || 'none'}]`
+      ));
+
+      const wikiLines = webResearch.wikipediaSnippets.slice(0, 4).map((w, i) => (
+        `[W${i + 1}] ${w.title}: "${w.snippet}"`
+      ));
+
+      const userFramesForPass2 = allImages.slice(0, 2);
+      const refPhoto = webResearch.referencePhotos[0] || null;
+      const pass2Images = refPhoto?.buffer
+        ? [...userFramesForPass2, { buffer: refPhoto.buffer, mimeType: refPhoto.mimeType || 'image/jpeg' }]
+        : userFramesForPass2;
 
       const verifyPrompt = [
         'PASS 1 INITIAL HYPOTHESIS:',
@@ -652,18 +704,30 @@ export async function runForensicVisualPipeline({
             confidence: c.confidence
           }))
         }),
+        refPhoto?.buffer
+          ? `VISUAL COMPARISON IMAGE NOTE: The first ${userFramesForPass2.length} image(s) are the USER'S PHOTO. The FINAL image is a REAL Wikimedia Commons street-level reference photo titled "${refPhoto.title}" taken at (${refPhoto.lat}, ${refPhoto.lon}), ${refPhoto.distMeters}m from Candidate #1. Visually compare the building facade, roof, signage, and surroundings — if they DO NOT match, reject Candidate #1!`
+          : null,
+        contextLines.length > 0
+          ? `REAL-WORLD OPENSTREETMAP SURROUNDINGS (FACT-CHECK AGAINST PHOTO!):\n${contextLines.join('\n')}`
+          : null,
         hitLines.length > 0
-          ? `REAL-WORLD OPENSTREETMAP / WIKIPEDIA RECORDS FOUND NEARBY:\n${hitLines.join('\n')}`
-          : 'No exact POI match returned from OSM search; double-check all store logos, OCR digits, architecture, and regional details. If exact street/branch is not visible, report the true General Area and realistic radiusKm honestly.',
-        'Re-inspect the image(s) carefully, resolve any OCR digit errors or look-alike country traps, adopt exact verified OSM/Wikipedia coordinates ONLY if they genuinely match the visible scene, and return the complete final strict JSON.'
-      ].join('\n\n');
+          ? `OPENSTREETMAP / WIKIPEDIA EXACT CANDIDATE RECORDS:\n${hitLines.join('\n')}`
+          : null,
+        similarLines.length > 0
+          ? `SIMILAR LOCATIONS / OTHER BRANCHES FOUND IN THE REGION:\n${similarLines.join('\n')}`
+          : null,
+        wikiLines.length > 0
+          ? `WIKIPEDIA WEB SEARCH SNIPPETS:\n${wikiLines.join('\n')}`
+          : null,
+        'Re-inspect the user photo carefully against ALL real-world web/OSM evidence above. Reject any wrong famous branch (like Greenwich when surroundings do not match!), switch to a verified matching branch if proven, OR step back honestly to the General Area with realistic radiusKm if multiple similar branches could match. Return complete final strict JSON.'
+      ].filter(Boolean).join('\n\n');
 
       const pass2Call = await callVisionModel({
-        images: allImages.slice(0, 3),
+        images: pass2Images,
         systemPrompt: VERIFICATION_SYSTEM_PROMPT,
         userPrompt: verifyPrompt,
         config,
-        thinkingBudget: 384,
+        thinkingBudget: 512,
         fetchImpl
       });
 
@@ -675,7 +739,7 @@ export async function runForensicVisualPipeline({
         });
         const regrounded = await groundVisionCandidates(pass2Parsed.candidates, groundingFetchImpl, mergedBrands);
         const snappedCandidates = regrounded.candidates.map((cand) => {
-          if (cand.grounding?.verified || typeof cand.lat !== 'number' || typeof cand.lon !== 'number') {
+          if (cand.grounding?.verified || isGenericChainCandidate(cand) || typeof cand.lat !== 'number' || typeof cand.lon !== 'number') {
             return cand;
           }
           const nearHit = groundedStage.allHits.find(
@@ -686,6 +750,7 @@ export async function runForensicVisualPipeline({
 
         finalResult = {
           summary: pass2Parsed.summary || pass1Parsed.summary,
+          webSearchQueries: pass2Parsed.webSearchQueries?.length ? pass2Parsed.webSearchQueries : pass1Parsed.webSearchQueries,
           detectedBrands: pass2Parsed.detectedBrands?.length ? pass2Parsed.detectedBrands : pass1Parsed.detectedBrands,
           matchedBrands: mergedBrands,
           deductionChain: pass2Parsed.deductionChain || pass1Parsed.deductionChain,
@@ -708,6 +773,7 @@ export async function runForensicVisualPipeline({
   }
 
   const anyGrounded = finalResult.candidates.some((c) => c.grounding?.verified);
+  const publicRefPhotos = (webResearch.referencePhotos || []).map(({ buffer: _drop, ...meta }) => meta);
 
   return {
     provider: config.provider,
@@ -718,7 +784,16 @@ export async function runForensicVisualPipeline({
       framesAnalyzed: allImages.length,
       grounded: anyGrounded,
       groundingCandidatesChecked: groundedStage.allHits.length,
+      webSimilarCount: webResearch.similarLocations.length,
+      wikimediaRefChecked: publicRefPhotos.length,
       durationMs: Date.now() - startedAt
+    },
+    webResearch: {
+      queriesRun: webResearch.queriesRun,
+      similarLocations: webResearch.similarLocations,
+      wikipediaSnippets: webResearch.wikipediaSnippets,
+      nearbyContexts: webResearch.nearbyContexts,
+      referencePhotos: publicRefPhotos
     },
     ...finalResult
   };

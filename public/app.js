@@ -13,6 +13,7 @@ const state = {
   searchMarker: null,
   solverLayer: null,
   clueLayer: null,
+  similarLayer: null,
   selectedClueIds: new Set(),
   nextId: 1,
   envVisionProvider: null,
@@ -231,6 +232,7 @@ L.control.layers({
 
 state.solverLayer = L.layerGroup().addTo(map);
 state.clueLayer = L.layerGroup().addTo(map);
+state.similarLayer = L.layerGroup().addTo(map);
 
 solverDate.value = new Date().toISOString().slice(0, 16);
 
@@ -873,13 +875,35 @@ function gaugeColor(pct) {
   return 'linear-gradient(90deg, #f59e0b, #fbbf24)';
 }
 
+function refreshSimilarMarkers(item) {
+  state.similarLayer.clearLayers();
+  const simList = item?.data?.vision?.webResearch?.similarLocations || [];
+  if (simList.length === 0) return;
+
+  const icon = L.divIcon({
+    className: '',
+    html: '<div class="similar-marker"></div>',
+    iconSize: [14, 14],
+    iconAnchor: [7, 7]
+  });
+
+  simList.forEach((s) => {
+    if (typeof s.lat !== 'number' || typeof s.lon !== 'number') return;
+    L.marker([s.lat, s.lon], { icon, zIndexOffset: 50 })
+      .bindPopup(`<div class="popup-box"><div class="popup-title">Similar Location: ${escapeHtml(s.name)}</div><div>${escapeHtml(s.formattedLabel)}</div><div class="popup-coords">${s.lat.toFixed(6)}, ${s.lon.toFixed(6)}</div></div>`)
+      .addTo(state.similarLayer);
+  });
+}
+
 function renderInspector() {
   const item = state.items.find((i) => i.id === state.selectedId);
   if (!item) {
+    state.similarLayer.clearLayers();
     inspector.classList.add('hidden');
     inspectorContent.innerHTML = '';
     return;
   }
+  refreshSimilarMarkers(item);
 
   const d = item.data;
   const previewSrc = item.previewUrl || d.thumbnailDataUrl;
@@ -1163,6 +1187,57 @@ function renderInspector() {
     `;
   }
 
+  // Live Web Research, Similar Locations & Street Reference Photos
+  const wr = vision?.webResearch;
+  if (wr && (wr.similarLocations?.length || wr.wikipediaSnippets?.length || wr.referencePhotos?.length || wr.nearbyContexts?.length)) {
+    html += `
+      <div class="detail-card">
+        <h3>🌐 Web Research &amp; Similar Locations <span>${wr.similarLocations?.length || 0} similar</span></h3>
+        ${wr.similarLocations?.length ? `
+          <div class="similar-list">
+            ${wr.similarLocations.map((s) => `
+              <div class="similar-item" data-sim-lat="${s.lat}" data-sim-lon="${s.lon}" data-sim-name="${escapeHtml(s.formattedLabel)}">
+                <div class="similar-top">
+                  <span>📍 ${escapeHtml(s.name)}</span>
+                  <span class="muted-text">${s.distKm !== null && s.distKm !== undefined ? `${s.distKm} km` : ''}</span>
+                </div>
+                <div class="similar-sub">${escapeHtml(s.formattedLabel)}</div>
+              </div>
+            `).join('')}
+          </div>
+        ` : ''}
+        ${wr.referencePhotos?.length ? wr.referencePhotos.map((rp) => `
+          <div class="ref-photo-row">
+            <img src="${escapeHtml(rp.thumbUrl)}" data-zoom-src="${escapeHtml(rp.thumbUrl)}" alt="${escapeHtml(rp.title)}" />
+            <div>
+              <div style="font-size:11px;font-weight:700;">Wikimedia Street Check (${rp.distMeters}m away)</div>
+              <div class="similar-sub">${escapeHtml(rp.title)}</div>
+              <a class="map-link" style="margin-top:4px;" href="${escapeHtml(rp.pageUrl)}" target="_blank" rel="noopener noreferrer">View Source ↗</a>
+            </div>
+          </div>
+        `).join('') : ''}
+        ${wr.nearbyContexts?.length ? `
+          <div class="evidence-card" style="margin-top:7px;">
+            <h4>OSM Surrounding Fact-Check</h4>
+            ${wr.nearbyContexts.map((ctx) => `
+              <p><strong>${escapeHtml(ctx.placeName)}:</strong> ${escapeHtml([
+                ctx.nearbyStreets?.length ? `Streets: ${ctx.nearbyStreets.slice(0, 4).join(', ')}` : null,
+                ctx.nearbyStations?.length ? `Stations: ${ctx.nearbyStations.slice(0, 2).join(', ')}` : null,
+                ctx.nearbyShops?.length ? `Neighbors: ${ctx.nearbyShops.slice(0, 4).join(', ')}` : null
+              ].filter(Boolean).join(' • ') || 'Sparse surrounding OSM tags')}</p>
+            `).join('')}
+          </div>
+        ` : ''}
+        ${wr.wikipediaSnippets?.length ? wr.wikipediaSnippets.slice(0, 3).map((w) => `
+          <div class="wiki-snippet-item">
+            <a href="${escapeHtml(w.url)}" target="_blank" rel="noopener noreferrer">${escapeHtml(w.title)} ↗</a>
+            <div>${escapeHtml(w.snippet)}</div>
+          </div>
+        `).join('') : ''}
+      </div>
+    `;
+  }
+
   if (astro && (astro.solar || astro.lunar)) {
     const s = astro.solar;
     const l = astro.lunar;
@@ -1246,6 +1321,17 @@ function renderInspector() {
       renderInspector();
       if (cand && typeof cand.lat === 'number' && typeof cand.lon === 'number') {
         map.setView([cand.lat, cand.lon], zoomForRadiusKm(cand.radiusKm, cand.grounding?.verified), { animate: true });
+      }
+    });
+  }
+
+  for (const sim of inspectorContent.querySelectorAll('.similar-item')) {
+    sim.addEventListener('click', () => {
+      const lat = Number(sim.getAttribute('data-sim-lat'));
+      const lon = Number(sim.getAttribute('data-sim-lon'));
+      const label = sim.getAttribute('data-sim-name') || 'Similar Location';
+      if (Number.isFinite(lat) && Number.isFinite(lon)) {
+        plotSearchPin(lat, lon, '🌐 Similar Location Match', label);
       }
     });
   }
@@ -2006,6 +2092,7 @@ clearSearchBtn.addEventListener('click', clearSearchPin);
 clearOverlaysBtn.addEventListener('click', () => {
   state.solverLayer.clearLayers();
   state.clueLayer.clearLayers();
+  state.similarLayer.clearLayers();
   solverStatus.classList.add('hidden');
   updateLegendVisibility();
 });
