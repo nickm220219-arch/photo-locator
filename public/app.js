@@ -22,6 +22,10 @@ const state = {
   trainingStats: { total: 0, correct: 0, imprecise: 0, wrong: 0, entries: [] },
   storageSummary: { totalScans: 0, totalChatMessages: 0, totalSearches: 0, totalTrainingLessons: 0, diskBytes: 0, recentScans: [], recentSearches: [] },
   vaultTab: 'scans',
+  clueCatalogById: new Map(),
+  lastClueMatches: [],
+  standaloneChatHistory: [],
+  mapVisible: false,
   visionSettings: loadVisionSettings()
 };
 
@@ -221,18 +225,49 @@ const visionTestBtn = document.getElementById('vision-test-btn');
 const visionSaveBtn = document.getElementById('vision-save-btn');
 const visionClearBtn = document.getElementById('vision-clear-btn');
 
-// Initialize Leaflet map with 3 base layers
-const osmLayer = L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
-  maxZoom: 19,
-  attribution: '&copy; OpenStreetMap contributors'
-});
+// Map Reveal, Always-On Chat Drawer, Manual Clue Adjustment & Mobile Quick Nav
+const hideMapBtn = document.getElementById('hide-map-btn');
+const mapPanelEl = document.getElementById('map-panel');
+const sidebarPanelEl = document.getElementById('sidebar-panel');
+const mobileQuickNav = document.getElementById('mobile-quick-nav');
+const inspectorAdjustCluesBtn = document.getElementById('inspector-adjust-clues-btn');
+const manualActivePhotoBadge = document.getElementById('manual-active-photo-badge');
+const manualClueNotesInput = document.getElementById('manual-clue-notes');
+const applyManualCluesAiBtn = document.getElementById('apply-manual-clues-ai-btn');
+const plotManualCluesMapBtn = document.getElementById('plot-manual-clues-map-btn');
+const globalChatOpenBtn = document.getElementById('global-chat-open-btn');
+const heroOpenChatBtn = document.getElementById('hero-open-chat-btn');
+const floatingChatFab = document.getElementById('floating-chat-fab');
+const globalChatDrawer = document.getElementById('global-chat-drawer');
+const closeGlobalChatBtn = document.getElementById('close-global-chat-btn');
+const globalChatClearBtn = document.getElementById('global-chat-clear-btn');
+const globalChatContextPill = document.getElementById('global-chat-context-pill');
+const globalChatMessages = document.getElementById('global-chat-messages');
+const globalChatForm = document.getElementById('global-chat-form');
+const globalChatInput = document.getElementById('global-chat-input');
+const globalChatSend = document.getElementById('global-chat-send');
 
-const cartoLayer = L.tileLayer('https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png', {
-  maxZoom: 20,
-  attribution: '&copy; OpenStreetMap &copy; CARTO'
-});
+// Initialize Leaflet map with Satellite Hybrid as the ALWAYS-ON default base layer
+const satelliteImageryLayer = L.tileLayer(
+  'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
+  {
+    maxZoom: 19,
+    attribution: 'Tiles &copy; Esri, Maxar, Earthstar Geographics'
+  }
+);
 
-const satelliteLayer = L.tileLayer(
+const satelliteLabelsOverlay = L.tileLayer(
+  'https://services.arcgisonline.com/ArcGIS/rest/services/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}',
+  {
+    maxZoom: 19,
+    opacity: 0.92,
+    attribution: 'Labels &copy; Esri'
+  }
+);
+
+const satelliteHybridLayer = L.layerGroup([satelliteImageryLayer, satelliteLabelsOverlay]);
+
+const satelliteCleanLayer = L.tileLayer(
   'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
   {
     maxZoom: 19,
@@ -240,17 +275,62 @@ const satelliteLayer = L.tileLayer(
   }
 );
 
+const cartoLayer = L.tileLayer('https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png', {
+  maxZoom: 20,
+  attribution: '&copy; OpenStreetMap &copy; CARTO'
+});
+
+const darkMapLayer = L.tileLayer('https://{s}.basemaps.cartocdn.com/dark_all/{z}/{x}/{y}{r}.png', {
+  maxZoom: 20,
+  attribution: '&copy; OpenStreetMap &copy; CARTO'
+});
+
 const map = L.map('map', {
   center: [25, 4],
   zoom: 2,
-  layers: [cartoLayer]
+  layers: [satelliteHybridLayer]
 });
 
 L.control.layers({
-  'Carto Voyager': cartoLayer,
-  'OpenStreetMap': osmLayer,
-  'Satellite (Esri)': satelliteLayer
+  '🛰️ Satellite Hybrid': satelliteHybridLayer,
+  '🛰️ Satellite Clean': satelliteCleanLayer,
+  '🗺️ Street Map': cartoLayer,
+  '🌑 Dark Map': darkMapLayer
 }, {}, { position: 'topright' }).addTo(map);
+
+function revealWorkspaceMap() {
+  if (!state.mapVisible || document.body.classList.contains('map-hidden')) {
+    state.mapVisible = true;
+    document.body.classList.remove('map-hidden');
+    mobileQuickNav?.classList.remove('hidden');
+    setTimeout(() => map.invalidateSize(), 60);
+    setTimeout(() => map.invalidateSize(), 260);
+  }
+}
+
+function hideWorkspaceMap() {
+  state.mapVisible = false;
+  document.body.classList.add('map-hidden');
+  mobileQuickNav?.classList.add('hidden');
+}
+
+function switchToPhotosTab() {
+  tabPhotos.classList.add('active');
+  tabPhotos.setAttribute('aria-selected', 'true');
+  tabClues.classList.remove('active');
+  tabClues.setAttribute('aria-selected', 'false');
+  panelPhotos.classList.remove('hidden');
+  panelClues.classList.add('hidden');
+}
+
+function switchToCluesTab() {
+  tabClues.classList.add('active');
+  tabClues.setAttribute('aria-selected', 'true');
+  tabPhotos.classList.remove('active');
+  tabPhotos.setAttribute('aria-selected', 'false');
+  panelClues.classList.remove('hidden');
+  panelPhotos.classList.add('hidden');
+}
 
 state.solverLayer = L.layerGroup().addTo(map);
 state.clueLayer = L.layerGroup().addTo(map);
@@ -945,14 +1025,19 @@ function refreshSimilarMarkers(item) {
 
 function renderInspector() {
   const item = state.items.find((i) => i.id === state.selectedId);
+  if (manualActivePhotoBadge) {
+    manualActivePhotoBadge.textContent = item ? `Adjusting: ${item.data.filename}` : 'General Mode';
+  }
   if (!item) {
     state.similarLayer.clearLayers();
     state.altCandidatesLayer.clearLayers();
     inspector.classList.add('hidden');
     inspectorContent.innerHTML = '';
+    renderGlobalChat();
     return;
   }
   refreshSimilarMarkers(item);
+  renderGlobalChat();
 
   const d = item.data;
   const previewSrc = item.previewUrl || d.mediaUrl || d.thumbnailDataUrl;
@@ -1763,6 +1848,7 @@ async function runDeepVisualScan(item) {
 
 function selectItem(id, panToMap = true) {
   state.selectedId = id;
+  revealWorkspaceMap();
   refreshPinMarkers();
   renderList();
   renderInspector();
@@ -1775,8 +1861,11 @@ function selectItem(id, panToMap = true) {
       const targetZoom = coords.isAi
         ? zoomForRadiusKm(coords.radiusKm, activeCand?.grounding?.verified)
         : 16;
-      map.setView([coords.lat, coords.lon], targetZoom, { animate: true });
-      item.marker?.openPopup();
+      setTimeout(() => {
+        map.invalidateSize();
+        map.setView([coords.lat, coords.lon], targetZoom, { animate: true });
+        item.marker?.openPopup();
+      }, 90);
     }
   }
 }
@@ -1922,11 +2011,16 @@ async function uploadFiles(files) {
     });
 
     state.selectedId = firstNewId ?? state.selectedId;
+    revealWorkspaceMap();
+    switchToPhotosTab();
     refreshPinMarkers();
     renderList();
     renderInspector();
     updateControls();
-    fitAllPins();
+    setTimeout(() => {
+      map.invalidateSize();
+      fitAllPins();
+    }, 120);
     fetchStorageSummary();
 
     const elapsedSec = ((performance.now() - t0) / 1000).toFixed(1);
@@ -1979,6 +2073,7 @@ function clearSearchPin() {
 }
 
 function plotSearchPin(lat, lon, title, addressText) {
+  revealWorkspaceMap();
   if (state.searchMarker) map.removeLayer(state.searchMarker);
   const icon = L.divIcon({
     className: '',
@@ -1995,7 +2090,11 @@ function plotSearchPin(lat, lon, title, addressText) {
       <div class="popup-coords">${Number(lat).toFixed(6)}, ${Number(lon).toFixed(6)}</div>
     </div>
   `).openPopup();
-  map.setView([lat, lon], 16, { animate: true });
+  setTimeout(() => {
+    map.invalidateSize();
+    map.setView([lat, lon], 16, { animate: true });
+    state.searchMarker?.openPopup();
+  }, 90);
   clearSearchBtn.classList.remove('hidden');
 }
 
@@ -2050,6 +2149,10 @@ async function loadClueCatalog() {
     const res = await fetch('/api/clues/catalog', { headers: buildAccessHeaders() });
     const data = await res.json();
     clueCategories.innerHTML = '';
+    state.clueCatalogById.clear();
+    for (const c of (data.clues || [])) {
+      state.clueCatalogById.set(c.id, c);
+    }
 
     for (const cat of data.categories || []) {
       const card = document.createElement('div');
@@ -2098,6 +2201,7 @@ async function deduceFromSelectedClues() {
     });
     const data = await res.json();
     const matches = data.matches || [];
+    state.lastClueMatches = matches;
     clueMatchesList.innerHTML = '';
     clueMatchesCount.textContent = `${clueIds.length} clue${clueIds.length === 1 ? '' : 's'} active`;
 
@@ -2121,7 +2225,11 @@ async function deduceFromSelectedClues() {
         ${m.contradictingClues.length ? `<div class="match-contra">⚠ ${escapeHtml(m.contradictingClues[0])}</div>` : ''}
       `;
       li.addEventListener('click', () => {
-        map.setView([m.lat, m.lon], 5, { animate: true });
+        revealWorkspaceMap();
+        setTimeout(() => {
+          map.invalidateSize();
+          map.setView([m.lat, m.lon], 5, { animate: true });
+        }, 90);
       });
       clueMatchesList.appendChild(li);
 
@@ -2199,7 +2307,11 @@ async function runSolarSolver() {
     });
 
     const bounds = L.latLngBounds(matches.map((m) => [m.lat, m.lon]));
-    map.fitBounds(bounds.pad(0.2), { maxZoom: 5 });
+    revealWorkspaceMap();
+    setTimeout(() => {
+      map.invalidateSize();
+      map.fitBounds(bounds.pad(0.2), { maxZoom: 5 });
+    }, 90);
 
     solverStatus.textContent = `Plotted ${matches.length} matching corridor points.`;
     solverStatus.classList.remove('hidden');
@@ -2368,8 +2480,164 @@ document.addEventListener('keydown', (e) => {
     visionModal.classList.add('hidden');
     trainingModal.classList.add('hidden');
     storageModal.classList.add('hidden');
+    globalChatDrawer?.classList.add('hidden');
   }
 });
+
+// Always-On Light Gemini Chat Drawer (works with OR without a photo!)
+function getActiveChatContext() {
+  const item = state.items.find((i) => i.id === state.selectedId) || null;
+  return {
+    item,
+    history: item ? (item.chatHistory = item.chatHistory || []) : state.standaloneChatHistory
+  };
+}
+
+function renderGlobalChat() {
+  if (!globalChatMessages) return;
+  const { item, history } = getActiveChatContext();
+  if (globalChatContextPill) {
+    globalChatContextPill.textContent = item
+      ? `Investigating: ${item.data.filename} • gemini-3.5-flash-lite`
+      : 'Always-on detective mode (no photo needed) • gemini-3.5-flash-lite';
+  }
+
+  if (!history || history.length === 0) {
+    globalChatMessages.innerHTML = `
+      <div class="chat-bubble assistant">
+        <div><strong>Hi! I'm Light Gemini (3.5 Flash Lite).</strong><br/>Ask me anything at any time—even before uploading a photo! Describe store signs, bricks, postcodes, road markings, or sun shadows and I'll search OpenStreetMap &amp; Wikipedia live and plot clickable pins on the Satellite Map.</div>
+      </div>
+    `;
+    return;
+  }
+
+  globalChatMessages.innerHTML = history.map((m) => `
+    <div class="chat-bubble ${m.role === 'user' ? 'user' : 'assistant'}">
+      <div>${escapeHtml(m.text)}</div>
+      ${m.suggestedLocations?.length ? `
+        <div class="chat-suggested-locs">
+          ${m.suggestedLocations.map((loc) => `
+            <button type="button" class="chat-loc-pill global-chat-loc-btn" data-chat-lat="${loc.lat}" data-chat-lon="${loc.lon}" data-chat-label="${escapeHtml(loc.placeName)}" data-chat-sub="${escapeHtml(loc.generalArea || loc.reasoning || '')}">
+              🛰️ ${escapeHtml(loc.flag || '')} <strong>${escapeHtml(loc.placeName)}</strong> — ${loc.precisionPct ?? 50}% prec (${escapeHtml(formatRadius(loc.radiusKm))})
+            </button>
+          `).join('')}
+        </div>
+      ` : ''}
+    </div>
+  `).join('');
+
+  for (const btn of globalChatMessages.querySelectorAll('.global-chat-loc-btn')) {
+    btn.addEventListener('click', () => {
+      const lat = Number(btn.getAttribute('data-chat-lat'));
+      const lon = Number(btn.getAttribute('data-chat-lon'));
+      const label = btn.getAttribute('data-chat-label') || 'Light Gemini Match';
+      const sub = btn.getAttribute('data-chat-sub') || '';
+      if (Number.isFinite(lat) && Number.isFinite(lon)) {
+        plotSearchPin(lat, lon, `🛰️ ${label}`, sub);
+        if (window.innerWidth <= 960) {
+          globalChatDrawer?.classList.add('hidden');
+          mapPanelEl?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        }
+      }
+    });
+  }
+  globalChatMessages.scrollTop = globalChatMessages.scrollHeight;
+}
+
+function openGlobalChat() {
+  renderGlobalChat();
+  globalChatDrawer?.classList.remove('hidden');
+  setTimeout(() => globalChatInput?.focus(), 60);
+}
+
+async function sendAlwaysOnChatMessage(userMessage) {
+  const cleanMsg = String(userMessage || '').trim();
+  if (!cleanMsg) return;
+  if (!getActiveVisionConfig()) {
+    openVisionModal();
+    return;
+  }
+
+  const { item, history } = getActiveChatContext();
+  if (item) {
+    if (globalChatSend) {
+      globalChatSend.disabled = true;
+      globalChatSend.textContent = '...';
+    }
+    try {
+      await sendLightGeminiChat(item, cleanMsg);
+      renderGlobalChat();
+    } finally {
+      if (globalChatSend) {
+        globalChatSend.disabled = false;
+        globalChatSend.textContent = 'Ask';
+      }
+    }
+    return;
+  }
+
+  // Standalone Light Gemini Research Chat (no photo uploaded yet!)
+  history.push({ role: 'user', text: cleanMsg });
+  renderGlobalChat();
+
+  if (globalChatSend) {
+    globalChatSend.disabled = true;
+    globalChatSend.textContent = '...';
+  }
+
+  try {
+    const form = new FormData();
+    form.append('message', cleanMsg);
+    form.append('history', JSON.stringify(history.slice(-6).map((m) => ({ role: m.role, text: m.text }))));
+
+    const res = await fetch('/api/chat-research', {
+      method: 'POST',
+      headers: buildVisionHeaders(),
+      body: form
+    });
+    const payload = await res.json();
+    if (!res.ok) throw new Error(payload.error || `HTTP ${res.status}`);
+
+    history.push({
+      role: 'assistant',
+      text: payload.reply,
+      suggestedLocations: payload.suggestedLocations || [],
+      webHits: payload.webHits || []
+    });
+    renderGlobalChat();
+  } catch (err) {
+    history.push({ role: 'assistant', text: `Research error: ${err.message}` });
+    renderGlobalChat();
+  } finally {
+    if (globalChatSend) {
+      globalChatSend.disabled = false;
+      globalChatSend.textContent = 'Ask';
+    }
+  }
+}
+
+async function applyManualCluesToAI() {
+  const checkedLabels = [...state.selectedClueIds]
+    .map((id) => state.clueCatalogById.get(id)?.label || id);
+  const customNotes = (manualClueNotesInput?.value || '').trim();
+
+  if (checkedLabels.length === 0 && !customNotes) {
+    showStatus('Check at least one clue or type what you see in the photo first.', 'error');
+    return;
+  }
+
+  const promptParts = ['USER MANUAL CLUE ADJUSTMENTS — Re-evaluate the location carefully using what I personally observe:'];
+  if (checkedLabels.length > 0) {
+    promptParts.push(`Confirmed visual clues I see: ${checkedLabels.join('; ')}.`);
+  }
+  if (customNotes) {
+    promptParts.push(`My specific observations / corrections: "${customNotes}".`);
+  }
+  promptParts.push('Search OpenStreetMap & Wikipedia for matching places and give me 3-5 distinct candidate locations with exact coordinates and precision %.');
+
+  openGlobalChat();
+  await sendAlwaysOnChatMessage(promptParts.join(' '));
+}
 
 // Persistent Storage Vault helpers
 async function fetchStorageSummary() {
@@ -2458,13 +2726,17 @@ async function restoreSavedScansFromVault(limit = 12, quiet = true) {
   }
   if (added > 0) {
     if (!state.selectedId && state.items[0]) state.selectedId = state.items[0].id;
+    revealWorkspaceMap();
     refreshPinMarkers();
     renderList();
     renderInspector();
     updateControls();
-    fitAllPins();
+    setTimeout(() => {
+      map.invalidateSize();
+      fitAllPins();
+    }, 100);
     if (!quiet) {
-      showStatus(`Loaded ${added} saved scan${added === 1 ? '' : 's'} & chat history from Storage Vault.`, 'success');
+      showStatus(`Loaded ${added} saved scan${added === 1 ? '' : 's'} & chat history from Vault.`, 'success');
     }
   }
 }
@@ -2663,23 +2935,75 @@ for (const presetBtn of document.querySelectorAll('[data-preset-model]')) {
   });
 }
 
-tabPhotos.addEventListener('click', () => {
-  tabPhotos.classList.add('active');
-  tabPhotos.setAttribute('aria-selected', 'true');
-  tabClues.classList.remove('active');
-  tabClues.setAttribute('aria-selected', 'false');
-  panelPhotos.classList.remove('hidden');
-  panelClues.classList.add('hidden');
+tabPhotos.addEventListener('click', switchToPhotosTab);
+tabClues.addEventListener('click', switchToCluesTab);
+
+hideMapBtn?.addEventListener('click', hideWorkspaceMap);
+inspectorAdjustCluesBtn?.addEventListener('click', () => {
+  switchToCluesTab();
+  manualClueNotesInput?.focus();
 });
 
-tabClues.addEventListener('click', () => {
-  tabClues.classList.add('active');
-  tabClues.setAttribute('aria-selected', 'true');
-  tabPhotos.classList.remove('active');
-  tabPhotos.setAttribute('aria-selected', 'false');
-  panelClues.classList.remove('hidden');
-  panelPhotos.classList.add('hidden');
+applyManualCluesAiBtn?.addEventListener('click', applyManualCluesToAI);
+plotManualCluesMapBtn?.addEventListener('click', async () => {
+  await deduceFromSelectedClues();
+  if (state.lastClueMatches.length > 0) {
+    const top = state.lastClueMatches[0];
+    revealWorkspaceMap();
+    setTimeout(() => {
+      map.invalidateSize();
+      map.setView([top.lat, top.lon], 5, { animate: true });
+    }, 90);
+  } else {
+    showStatus('Check one or more visual clues below to plot matching regions on the Satellite Map.', 'error');
+  }
 });
+
+globalChatOpenBtn?.addEventListener('click', openGlobalChat);
+heroOpenChatBtn?.addEventListener('click', openGlobalChat);
+floatingChatFab?.addEventListener('click', openGlobalChat);
+closeGlobalChatBtn?.addEventListener('click', () => globalChatDrawer?.classList.add('hidden'));
+globalChatClearBtn?.addEventListener('click', () => {
+  const { item } = getActiveChatContext();
+  if (item) item.chatHistory = [];
+  else state.standaloneChatHistory = [];
+  renderGlobalChat();
+  if (item) renderInspector();
+});
+globalChatForm?.addEventListener('submit', (e) => {
+  e.preventDefault();
+  const msg = globalChatInput?.value.trim();
+  if (!msg) return;
+  if (globalChatInput) globalChatInput.value = '';
+  sendAlwaysOnChatMessage(msg);
+});
+for (const chip of document.querySelectorAll('.global-chat-chip')) {
+  chip.addEventListener('click', () => {
+    const q = chip.getAttribute('data-q') || '';
+    if (q) sendAlwaysOnChatMessage(q);
+  });
+}
+
+// Mobile Quick-View Switcher bindings
+for (const mqBtn of document.querySelectorAll('.mq-btn')) {
+  mqBtn.addEventListener('click', () => {
+    document.querySelectorAll('.mq-btn').forEach((b) => b.classList.remove('active'));
+    mqBtn.classList.add('active');
+    const mode = mqBtn.getAttribute('data-mq');
+    if (mode === 'map') {
+      revealWorkspaceMap();
+      mapPanelEl?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    } else if (mode === 'details') {
+      switchToPhotosTab();
+      (inspector && !inspector.classList.contains('hidden') ? inspector : sidebarPanelEl)?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    } else if (mode === 'clues') {
+      switchToCluesTab();
+      sidebarPanelEl?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    } else if (mode === 'chat') {
+      openGlobalChat();
+    }
+  });
+}
 
 dropzone.addEventListener('click', () => fileInput.click());
 dropzone.addEventListener('keydown', (e) => {
@@ -2811,5 +3135,6 @@ visionClearBtn.addEventListener('click', () => {
 updateControls();
 fetchEnvVisionConfig();
 fetchTrainingStats();
-restoreSavedScansFromVault(15, true);
+fetchStorageSummary();
+renderGlobalChat();
 loadClueCatalog();

@@ -2,10 +2,13 @@
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
-  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>GeoForensics Studio — International Photo &amp; Store Locator</title>
-  <meta name="theme-color" content="#070b14" />
+  <meta name="theme-color" content="#060913" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <meta property="og:title" content="GeoForensics Studio — International Photo &amp; Store Locator" />
+  <meta property="og:description" content="AI satellite geolocation, UK &amp; global store logo recognition, manual OSINT clue lab, and encrypted private vault. Created by keepout603." />
   <meta property="og:image" content="/logo.jpg" />
   <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
   <link rel="alternate icon" type="image/jpeg" href="/logo.jpg" />
@@ -16,18 +19,20 @@
   <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" crossorigin="" />
   <link rel="stylesheet" href="/styles.css" />
 </head>
-<body>
+<body class="map-hidden">
+  <div class="ambient-bg" aria-hidden="true"></div>
+
   <header class="topbar">
-    <div class="brand">
+    <div class="brand" id="brand-home-btn" title="GeoForensics Studio">
       <div class="brand-icon">
         <img class="brand-logo" src="/logo.jpg" alt="GeoForensics Studio Logo" width="44" height="44" />
       </div>
-      <div>
+      <div class="brand-text">
         <div class="brand-title-row">
           <h1>GeoForensics Studio</h1>
-          <span class="version-chip">HD v3</span>
+          <span class="version-chip">SAT AI</span>
         </div>
-        <span class="privacy-pill">🔒 AES-256-GCM Private Encrypted Vault • 1:1 Anti-Blur Zoom • UK &amp; Global Logos</span>
+        <span class="privacy-pill">🔒 AES-256-GCM Private Vault • Satellite Hybrid • UK &amp; Global Logos</span>
       </div>
     </div>
 
@@ -39,36 +44,82 @@
       <input
         id="search-input"
         type="text"
-        placeholder="Search coordinates (51.5007, -0.1246), DMS, postcode (SW1A 0AA), or store/street..."
+        placeholder="Search coordinates, postcode (SW1A 0AA), or store/street..."
         aria-label="Search coordinates, address, or postcode"
       />
       <button type="submit" id="search-btn" class="btn btn-primary btn-sm">Locate</button>
     </form>
 
     <div class="header-actions">
+      <button id="global-chat-open-btn" class="btn btn-chat-top btn-sm" title="Chat with Light Gemini AI anytime (with or without a photo)">
+        💬 AI Chat
+      </button>
       <button id="storage-modal-btn" class="btn btn-secondary btn-sm" title="Your private AES-256-GCM encrypted vault (only accessible by you)">
         🔒 Vault: <span id="storage-count">0</span>
       </button>
-      <button id="training-modal-btn" class="btn btn-secondary btn-sm" title="View & manage user-trained location lessons">
+      <button id="training-modal-btn" class="btn btn-secondary btn-sm" title="View &amp; manage your trained location lessons">
         🎓 Trained: <span id="training-count">0</span>
       </button>
       <button id="vision-settings-btn" class="btn btn-vision btn-sm" title="Configure AI visual geolocation">
         <span class="status-dot" id="vision-status-dot"></span>
-        <span id="vision-btn-label">AI Vision: Setup</span>
+        <span id="vision-btn-label">AI Vision</span>
       </button>
-      <button id="export-json-btn" class="btn btn-ghost btn-sm" disabled>JSON</button>
-      <button id="export-csv-btn" class="btn btn-ghost btn-sm" disabled>CSV</button>
+      <button id="export-json-btn" class="btn btn-ghost btn-sm hide-mobile" disabled>JSON</button>
+      <button id="export-csv-btn" class="btn btn-ghost btn-sm hide-mobile" disabled>CSV</button>
     </div>
   </header>
 
-  <main class="workspace">
-    <aside class="sidebar">
+  <!-- Mobile Quick-View Bar (only shown on phones when map is revealed) -->
+  <nav id="mobile-quick-nav" class="mobile-quick-nav hidden" aria-label="Mobile view switcher">
+    <button type="button" class="mq-btn active" data-mq="map">🛰️ Satellite Map</button>
+    <button type="button" class="mq-btn" data-mq="details">📋 Details</button>
+    <button type="button" class="mq-btn" data-mq="clues">🧭 Clue Guide</button>
+    <button type="button" class="mq-btn" data-mq="chat">💬 AI Chat</button>
+  </nav>
+
+  <main id="workspace" class="workspace">
+    <!-- Satellite Map Panel (hidden initially, revealed smoothly when a photo is sent or searched) -->
+    <section id="map-panel" class="map-panel" aria-label="Interactive Satellite Map">
+      <div id="map"></div>
+      <div class="map-overlay-controls">
+        <button id="fit-all-btn" class="btn btn-map btn-sm" disabled>Fit Pins</button>
+        <button id="clear-overlays-btn" class="btn btn-map btn-sm hidden">Clear Overlays</button>
+        <button id="clear-search-btn" class="btn btn-map btn-sm hidden">Clear Search</button>
+        <button id="hide-map-btn" class="btn btn-map btn-sm" title="Return to clean upload studio">Hide Map</button>
+      </div>
+      <div class="map-legend hidden" id="map-legend">
+        <span><i class="dot dot-exif"></i> Exact GPS</span>
+        <span><i class="dot dot-grounded"></i> OSM Verified</span>
+        <span><i class="dot dot-ai"></i> General Area</span>
+        <span><i class="dot dot-sun"></i> Sun Ray</span>
+        <span><i class="dot dot-shadow"></i> Shadow</span>
+        <span><i class="dot dot-corridor"></i> Solar Corridor</span>
+      </div>
+      <div id="search-results-drawer" class="search-results-drawer hidden" aria-label="Search results">
+        <div class="drawer-header">
+          <span id="search-results-title">Search Results</span>
+          <button id="close-search-drawer" class="btn btn-ghost btn-xs" aria-label="Close search results">✕</button>
+        </div>
+        <ul id="search-results-list" class="search-results-list"></ul>
+      </div>
+    </section>
+
+    <aside class="sidebar" id="sidebar-panel">
+      <!-- Clean Hero Banner shown when Map is Hidden (before sending a photo) -->
+      <section class="hero-intro" id="hero-intro">
+        <div class="hero-badge">🛰️ Satellite Precision • 🔒 End-to-End Encrypted Vault</div>
+        <h2 class="hero-headline">Locate any photo or video on Earth.</h2>
+        <p class="hero-copy">
+          Upload a crisp photo, screenshot, or video clip to instantly launch the live <strong>Satellite Map</strong>, decode UK &amp; global store logos, analyze sun/shadow geometry, and talk to <strong>Light Gemini AI</strong>.
+        </p>
+      </section>
+
       <nav class="sidebar-tabs" role="tablist">
         <button id="tab-photos" class="tab-btn active" role="tab" aria-selected="true" aria-controls="panel-photos">
-          Photo &amp; Video Scanner
+          📸 Photo &amp; Video Scanner
         </button>
         <button id="tab-clues" class="tab-btn" role="tab" aria-selected="false" aria-controls="panel-clues">
-          Clue &amp; Solar Lab
+          🧭 Clue Guide &amp; Lab
         </button>
       </nav>
 
@@ -84,32 +135,35 @@
               hidden
             />
             <div class="drop-icon-circle">
-              <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <svg viewBox="0 0 24 24" width="24" height="24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                 <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
                 <polyline points="17 8 12 3 7 8"></polyline>
                 <line x1="12" y1="3" x2="12" y2="15"></line>
               </svg>
             </div>
-            <p class="drop-title">Drop photos or videos here, or <span>browse files</span></p>
-            <p class="drop-sub">Lossless HD upload • Auto-sharpened 1:1 logo/sign crops • Sainsbury's, Tesco &amp; global brand AI</p>
+            <p class="drop-title">Drop a photo or video here, or <span>tap to browse</span></p>
+            <p class="drop-sub">Lossless HD • Anti-blur 1:1 logo/sign zoom • Pulls up Satellite Map automatically</p>
           </div>
           <div class="upload-actions">
             <button id="load-samples-btn" class="btn btn-secondary btn-sm">
-              Try 4 HD International Samples
+              🌍 Try 4 HD Samples
+            </button>
+            <button id="hero-open-chat-btn" class="btn btn-chat-top btn-sm" type="button">
+              💬 Ask Light Gemini
             </button>
             <button id="clear-all-btn" class="btn btn-ghost btn-sm" disabled>Clear</button>
           </div>
           <div id="status-banner" class="status-banner hidden" role="status" aria-live="polite"></div>
         </section>
 
-        <section class="list-section">
+        <section class="list-section" id="scanned-list-section">
           <div class="section-header">
             <h2>Scanned Media <span id="photo-count" class="count-badge">0</span></h2>
             <span id="located-summary" class="muted-text"></span>
           </div>
           <ul id="photo-list" class="photo-list">
             <li class="empty-state">
-              Drop any photo, screenshot, or video clip above — or click <strong>Try 4 HD International Samples</strong> to test instant mapping.
+              Send any photo, screenshot, or video clip above — the <strong>Satellite Map</strong> and full forensic report will open automatically.
             </li>
           </ul>
         </section>
@@ -117,21 +171,104 @@
         <section id="inspector" class="inspector hidden" aria-label="Selected photo metadata">
           <div class="section-header">
             <h2>Forensic Report</h2>
-            <button id="close-inspector-btn" class="btn btn-ghost btn-xs" aria-label="Close inspector">✕</button>
+            <div style="display:flex;gap:6px;align-items:center;">
+              <button id="inspector-adjust-clues-btn" class="btn btn-secondary btn-xs" type="button" title="Manually toggle or adjust clues you see">🧭 Adjust Clues</button>
+              <button id="close-inspector-btn" class="btn btn-ghost btn-xs" aria-label="Close inspector">✕</button>
+            </div>
           </div>
           <div id="inspector-content" class="inspector-content"></div>
         </section>
       </div>
 
-      <!-- TAB 2: Offline Visual Clue Deduction & Sun/Shadow Chronolocation -->
+      <!-- TAB 2: Manual Geolocation Academy, Clue Adjustment & Sun/Shadow Lab -->
       <div id="panel-clues" class="tab-panel hidden" role="tabpanel" aria-labelledby="tab-clues">
+        <!-- Interactive Field Guide teaching users how to locate photos manually -->
+        <section class="workbench-section academy-section">
+          <div class="section-header">
+            <h2>📖 How to Find a Location Manually</h2>
+            <span class="badge badge-grounded">Field Guide</span>
+          </div>
+          <p class="workbench-desc">
+            Learn the exact step-by-step OSINT workflow pros use to pinpoint a photo with their own eyes—then adjust any clue below to refine your results!
+          </p>
+          <div class="guide-accordion">
+            <details class="guide-card" open>
+              <summary>1. ☀️ Sun, Shadows &amp; Moon (Find the Hemisphere)</summary>
+              <p><strong>Noon shadows pointing North</strong> mean the Sun is in the South → <strong>Northern Hemisphere</strong> (UK, Europe, USA, Japan). <strong>Shadows pointing South</strong> → <strong>Southern Hemisphere</strong> (Australia, Brazil, South Africa). A crescent moon tilted flat like a boat (<code>∪</code>) means you are near the Equator.</p>
+            </details>
+            <details class="guide-card">
+              <summary>2. 🏪 Store Logos, Brands &amp; Regional Chains</summary>
+              <p>Look for regional giveaways: <strong>Sainsbury's, Tesco, Greggs, Boots, Asda, Royal Mail</strong> = UK. <strong>Penneys</strong> = Ireland (called <strong>Primark</strong> elsewhere). <strong>Booths</strong> = Northern England only; <strong>Scotmid</strong> = Scotland. Check for nearby chains (e.g., Sainsbury's next to Greggs or a TfL roundel) to narrow to one street!</p>
+            </details>
+            <details class="guide-card">
+              <summary>3. 🧱 Bricks, Roofs &amp; Windows</summary>
+              <p><strong>London stock yellow-brown or red Victorian brick + white sliding sash windows</strong> strongly indicate the UK/Ireland. <strong>Tilt-and-turn (Dreh-Kipp) windows + external roller shutters</strong> point to Germany/Austria/Poland. <strong>Dark curved ceramic tiles</strong> point to East Asia; terracotta barrel tiles point to the Mediterranean.</p>
+            </details>
+            <details class="guide-card">
+              <summary>4. 🚗 Driving Side, License Plates &amp; Street Signs</summary>
+              <p><strong>Left-hand traffic</strong> narrows Earth to UK, Ireland, Japan, Australia, NZ, South Africa, India, Thailand, etc. <strong>Yellow rear plates</strong> = UK, Netherlands, Luxembourg, or Hong Kong. Check road sign fonts, bollards, and red/black postboxes.</p>
+            </details>
+            <details class="guide-card">
+              <summary>5. 🔌 Indoor Photos (Sockets, Switches &amp; Radiators)</summary>
+              <p>Even inside a house, look closely at <strong>wall sockets</strong>: 3 rectangular pins with individual toggle switches = UK/Ireland (Type G); recessed round Schuko = Continental Europe (Type F); two flat vertical blades = North America / Japan. Ceiling bathroom pull-cord switches are uniquely UK!</p>
+            </details>
+            <details class="guide-card">
+              <summary>6. 🔤 Text, Postcodes &amp; Phone Formats</summary>
+              <p>Zoom in 1:1 on bins, delivery vans, estate-agent boards, and street plates. A single UK postcode prefix (like <code>IG10</code> = Loughton, <code>SE10</code> = Greenwich, <code>M1</code> = Manchester) or web domain (<code>.co.uk</code>, <code>.nl</code>, <code>.de</code>) instantly narrows the search radius to a few streets.</p>
+            </details>
+          </div>
+        </section>
+
+        <!-- Manual Adjustment Box: Tell the locator what YOU see that it missed or got wrong -->
+        <section class="workbench-section adjust-section">
+          <div class="section-header">
+            <h2>🔧 Adjust What You See (Manual Override)</h2>
+            <span id="manual-active-photo-badge" class="muted-text">General Mode</span>
+          </div>
+          <p class="workbench-desc">
+            Spot a store sign, brick style, road name, or detail the scanner missed—or uncheck something that isn't actually there? Toggle clues below and add your own visual notes to recalculate on the Satellite Map or send directly to Light Gemini!
+          </p>
+          <textarea
+            id="manual-clue-notes"
+            class="manual-notes-input"
+            rows="2"
+            placeholder="Describe what YOU see (e.g. 'Orange Sainsbury's sign, red brick building, bus stop says Loughton / IG10, NOT Greenwich')..."
+          ></textarea>
+          <div class="manual-adjust-actions">
+            <button id="apply-manual-clues-ai-btn" class="btn btn-primary btn-sm" type="button">
+              ✨ Re-Pinpoint With My Clues (Light Gemini)
+            </button>
+            <button id="plot-manual-clues-map-btn" class="btn btn-secondary btn-sm" type="button">
+              🛰️ Plot Offline Clues
+            </button>
+          </div>
+        </section>
+
         <section class="workbench-section">
           <div class="section-header">
-            <h2>Sun &amp; Shadow Chronolocation</h2>
+            <h2>57-Clue Visual Checklist</h2>
+            <button id="reset-clues-btn" class="btn btn-ghost btn-xs">Reset All</button>
+          </div>
+          <p class="workbench-desc">
+            Check every clue you spot (and uncheck anything you don't see) to adjust country &amp; region probabilities live.
+          </p>
+          <div id="clue-matches-box" class="clue-matches-box hidden">
+            <div class="matches-header">
+              <strong>Adjusted Matching Regions</strong>
+              <span id="clue-matches-count" class="muted-text"></span>
+            </div>
+            <ul id="clue-matches-list" class="clue-matches-list"></ul>
+          </div>
+          <div id="clue-categories" class="clue-categories"></div>
+        </section>
+
+        <section class="workbench-section">
+          <div class="section-header">
+            <h2>☀️ Sun &amp; Shadow Chronolocation</h2>
             <button id="use-photo-time-btn" class="btn btn-ghost btn-xs" title="Use capture timestamp from selected photo">Use Photo Time</button>
           </div>
           <p class="workbench-desc">
-            Compute which regions on Earth match an observed shadow direction or sun elevation at a given UTC timestamp.
+            Adjust the UTC time and shadow bearing you see to plot every matching daylight region on the Satellite Map.
           </p>
           <div class="solver-grid">
             <label class="field">
@@ -159,56 +296,52 @@
             </label>
           </div>
           <div class="solver-actions">
-            <button id="run-solver-btn" class="btn btn-primary btn-sm">Plot Solar Corridor on Map</button>
+            <button id="run-solver-btn" class="btn btn-primary btn-sm">🛰️ Plot Solar Corridor</button>
             <button id="clear-solver-btn" class="btn btn-ghost btn-sm">Clear</button>
           </div>
           <div id="solver-status" class="solver-status hidden"></div>
         </section>
-
-        <section class="workbench-section">
-          <div class="section-header">
-            <h2>57-Clue OSINT Deduction Lab</h2>
-            <button id="reset-clues-btn" class="btn btn-ghost btn-xs">Reset</button>
-          </div>
-          <p class="workbench-desc">
-            Toggle visible clues (UK store logos, brick bonds, socket types, sun/moon tilt, plates, scripts &amp; soil) to rank regions offline.
-          </p>
-          <div id="clue-matches-box" class="clue-matches-box hidden">
-            <div class="matches-header">
-              <strong>Top Matching Countries</strong>
-              <span id="clue-matches-count" class="muted-text"></span>
-            </div>
-            <ul id="clue-matches-list" class="clue-matches-list"></ul>
-          </div>
-          <div id="clue-categories" class="clue-categories"></div>
-        </section>
       </div>
     </aside>
-
-    <section class="map-panel">
-      <div id="map"></div>
-      <div class="map-overlay-controls">
-        <button id="fit-all-btn" class="btn btn-map btn-sm" disabled>Fit All Pins</button>
-        <button id="clear-overlays-btn" class="btn btn-map btn-sm hidden">Clear Overlays</button>
-        <button id="clear-search-btn" class="btn btn-map btn-sm hidden">Clear Search Pin</button>
-      </div>
-      <div class="map-legend hidden" id="map-legend">
-        <span><i class="dot dot-exif"></i> Exact GPS</span>
-        <span><i class="dot dot-grounded"></i> OSM Verified</span>
-        <span><i class="dot dot-ai"></i> General Area</span>
-        <span><i class="dot dot-sun"></i> Sun Ray</span>
-        <span><i class="dot dot-shadow"></i> Shadow</span>
-        <span><i class="dot dot-corridor"></i> Solar Corridor</span>
-      </div>
-      <div id="search-results-drawer" class="search-results-drawer hidden" aria-label="Search results">
-        <div class="drawer-header">
-          <span id="search-results-title">Search Results</span>
-          <button id="close-search-drawer" class="btn btn-ghost btn-xs" aria-label="Close search results">✕</button>
-        </div>
-        <ul id="search-results-list" class="search-results-list"></ul>
-      </div>
-    </section>
   </main>
+
+  <!-- Permanent Footer Attribution -->
+  <footer class="site-footer">
+    <span class="footer-brand">GeoForensics Studio</span>
+    <span class="footer-sep">•</span>
+    <span class="footer-credit">Created by <strong>keepout603</strong></span>
+    <span class="footer-sep hide-mobile">•</span>
+    <span class="footer-privacy hide-mobile">🔒 AES-256-GCM Encrypted Private Vault</span>
+  </footer>
+
+  <!-- Always-Available Floating Light Gemini Chat Launcher & Slide-Over Drawer -->
+  <button id="floating-chat-fab" class="floating-chat-fab" type="button" aria-label="Open Light Gemini AI Research Chat">
+    <span class="fab-pulse"></span>
+    💬 <span>Ask Light Gemini</span>
+  </button>
+
+  <aside id="global-chat-drawer" class="global-chat-drawer hidden" role="dialog" aria-label="Light Gemini Always-On Research Chat">
+    <div class="drawer-chat-header">
+      <div>
+        <h3>💬 Light Gemini Research Chat</h3>
+        <div id="global-chat-context-pill" class="drawer-chat-sub">Always ready • gemini-3.5-flash-lite + live OSM/Wikipedia</div>
+      </div>
+      <div style="display:flex;gap:6px;align-items:center;">
+        <button id="global-chat-clear-btn" class="btn btn-ghost btn-xs" type="button" title="Clear standalone chat">Clear</button>
+        <button id="close-global-chat-btn" class="btn btn-ghost btn-xs" type="button" aria-label="Close chat">✕</button>
+      </div>
+    </div>
+    <div class="drawer-chat-chips">
+      <button type="button" class="preset-chip global-chat-chip" data-q="Give me 4 different possible branches or towns where this photo could have been taken and compare their clues.">Different possible places</button>
+      <button type="button" class="preset-chip global-chat-chip" data-q="How can I tell UK vs Ireland vs Europe apart from street signs, bricks, and store logos?">Teach me manual clues</button>
+      <button type="button" class="preset-chip global-chat-chip" data-q="Search OpenStreetMap for Sainsbury's branches in West Essex near Loughton and list their streets.">Search UK store branches</button>
+    </div>
+    <div id="global-chat-messages" class="drawer-chat-messages"></div>
+    <form id="global-chat-form" class="drawer-chat-input-row">
+      <input id="global-chat-input" type="text" placeholder="Ask about any photo, clue, store logo, postcode, or town..." autocomplete="off" />
+      <button type="submit" id="global-chat-send" class="btn btn-primary btn-sm">Ask</button>
+    </form>
+  </aside>
 
   <!-- Persistent Storage Vault Modal -->
   <div id="storage-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true" aria-labelledby="storage-modal-title">
